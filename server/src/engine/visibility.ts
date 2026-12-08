@@ -7,7 +7,7 @@ const isSameRole = (viewer: Player, target: Player) => viewer.role === target.ro
 const isRadarRevealing = (room: Room, now: number) =>
   room.phase === 'HUNTING' && room.radarActiveUntilMs !== null && now < room.radarActiveUntilMs;
 
-const canSeeTeamDetails = (viewer: Player, target: Player) =>
+const canSeeBoundaryStatus = (viewer: Player, target: Player) =>
   isSelf(viewer, target) || isReferee(viewer) || isSameRole(viewer, target);
 
 const canSeeAntiCheatFlag = (viewer: Player, target: Player) =>
@@ -21,8 +21,8 @@ const canSeeLocation = (viewer: Player, target: Player, radarOn: boolean) =>
   || (isSameRole(viewer, target) && target.status === 'ALIVE')
   || isRevealedByRadar(viewer, target, radarOn);
 
-function publicStateOf(target: Player, viewer: Player, radarOn: boolean): PlayerPublicState {
-  const showTeamDetails = canSeeTeamDetails(viewer, target);
+function publicStateOf(viewer: Player, target: Player, radarOn: boolean): PlayerPublicState {
+  const showBoundaryStatus = canSeeBoundaryStatus(viewer, target);
   return {
     playerId: target.id,
     nickname: target.nickname,
@@ -32,8 +32,8 @@ function publicStateOf(target: Player, viewer: Player, radarOn: boolean): Player
     isConnected: target.isConnected,
     isHost: target.isHost,
     captureCount: target.captureCount,
-    isOutOfBounds: showTeamDetails && target.isOutOfBounds,
-    oobDeadlineMs: showTeamDetails ? target.oobDeadlineMs : null,
+    isOutOfBounds: showBoundaryStatus && target.isOutOfBounds,
+    oobDeadlineMs: showBoundaryStatus ? target.oobDeadlineMs : null,
     antiCheatFlag: canSeeAntiCheatFlag(viewer, target) ? target.antiCheatFlag : 'NONE',
     location: canSeeLocation(viewer, target, radarOn) ? target.location : null,
   };
@@ -59,6 +59,6 @@ export function buildRoomState(room: Room, viewerId: string, now: number): RoomS
     nextRadarAtMs: room.nextRadarAtMs,
     radarActiveUntilMs: radarOn ? room.radarActiveUntilMs : null,
     selfPlayerId: viewerId,
-    players: [...room.players.values()].map((target) => publicStateOf(target, viewer, radarOn)),
+    players: [...room.players.values()].map((target) => publicStateOf(viewer, target, radarOn)),
   };
 }

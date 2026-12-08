@@ -7,7 +7,7 @@ export const ROOM_IDLE_TTL_MS = 15 * 60_000;
 
 const ROOM_NOT_FOUND: AckResponse = Object.freeze({ ok: false, errorCode: 'ROOM_NOT_FOUND', message: 'no room with that code' });
 
-const normalisedRoomCode = (code: unknown) => (typeof code === 'string' ? code.toUpperCase() : '');
+const normalisedRoomCode = (code: unknown) => (typeof code === 'string' ? code.trim().toUpperCase() : '');
 const hasConnectedPlayer = (room: Room) => [...room.players.values()].some((player) => player.isConnected);
 
 export class RoomManager {
@@ -16,6 +16,10 @@ export class RoomManager {
   private readonly emptySinceMs = new Map<string, number>();
 
   constructor(private readonly rng: () => number = Math.random) {}
+
+  get seatedDeviceCount(): number {
+    return this.roomCodeByDevice.size;
+  }
 
   roomOf(deviceId: string): Room | undefined {
     const room = this.rooms.get(this.roomCodeByDevice.get(deviceId) ?? '');
@@ -63,6 +67,7 @@ export class RoomManager {
       this.recordEmptiness(room, now);
       if (this.idleMs(room.code, now) >= ROOM_IDLE_TTL_MS) this.destroy(room.code);
     }
+    this.forgetUnseatedDevices();
   }
 
   private seat(auth: JoinAuth, room: Room, asReferee: boolean, now: number): AckResponse {
@@ -87,8 +92,11 @@ export class RoomManager {
   private destroy(code: string): void {
     this.rooms.delete(code);
     this.emptySinceMs.delete(code);
-    for (const [deviceId, roomCode] of this.roomCodeByDevice) {
-      if (roomCode === code) this.roomCodeByDevice.delete(deviceId);
+  }
+
+  private forgetUnseatedDevices(): void {
+    for (const deviceId of this.roomCodeByDevice.keys()) {
+      if (!this.roomOf(deviceId)) this.roomCodeByDevice.delete(deviceId);
     }
   }
 }

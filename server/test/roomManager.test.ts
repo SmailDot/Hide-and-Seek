@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { RoomManager, ROOM_IDLE_TTL_MS } from '../src/engine/RoomManager.js';
-import { fence, HUNT, mulberry32, T0 } from './helpers.js';
+import { emitted, fence, HUNT, mulberry32, T0 } from './helpers.js';
 
 const auth = (id: string) => ({ deviceId: id, nickname: id, platform: 'web' as const });
 
@@ -64,6 +64,7 @@ describe('RoomManager edge cases', () => {
     expect(m.rooms.has(code)).toBe(true);
     m.tick(T0 + 60_000 + ROOM_IDLE_TTL_MS);
     expect(m.rooms.has(code)).toBe(false);
+    expect(m.seatedDeviceCount).toBe(0);
   });
   it('a player coming back online restarts the idle clock', () => {
     const m = new RoomManager();
@@ -139,6 +140,52 @@ describe('RoomManager edge cases', () => {
     m.tick(T0 + 180_000);
     expect(m.roomOf('b')).toBeUndefined();
     expect(m.roomOf('a')?.code).toBe(code);
+  });
+  it('a device leaving a running game for another room is eliminated there as LEFT and marked offline', () => {
+    const m = new RoomManager(mulberry32(3));
+    const running = codeOf(m.create(auth('h'), { config: { geofence: fence } }, T0));
+    for (const id of ['p', 'q']) m.join(auth(id), { roomCode: running }, T0);
+    const room = m.rooms.get(running)!;
+    room.start('h', T0);
+    room.drainEffects();
+    m.create(auth('p'), {}, T0 + 1);
+    expect(room.players.get('p')).toMatchObject({ status: 'ELIMINATED', isConnected: false });
+    expect(emitted(room.drainEffects(), 'player:captured').map((e) => e.payload))
+      .toContainEqual(expect.objectContaining({ victimId: 'p', reason: 'LEFT' }));
+  });
+  it('tick forgets a device kicked from its room', () => {
+    const m = new RoomManager();
+    const code = codeOf(m.create(auth('a'), {}, T0));
+    m.join(auth('b'), { roomCode: code }, T0);
+    m.rooms.get(code)!.refereeAction('a', { action: 'KICK', targetPlayerId: 'b' }, T0);
+    m.tick(T0 + 1);
+    expect(m.seatedDeviceCount).toBe(1);
+  });
+  it('tick forgets a device swept from the lobby after the reconnect grace', () => {
+    const m = new RoomManager();
+    const code = codeOf(m.create(auth('a'), {}, T0));
+    m.join(auth('b'), { roomCode: code }, T0);
+    m.disconnect('b', T0);
+    m.tick(T0 + 180_000);
+    expect(m.seatedDeviceCount).toBe(1);
+  });
+  it('tick forgets an absent device purged by a restart', () => {
+    const m = new RoomManager();
+    const code = codeOf(m.create(auth('h'), { config: { geofence: fence } }, T0));
+    for (const id of ['p', 'q']) m.join(auth(id), { roomCode: code }, T0);
+    const room = m.rooms.get(code)!;
+    room.start('h', T0);
+    m.disconnect('q', T0 + 1);
+    room.refereeAction('h', { action: 'END_GAME' }, T0 + 2);
+    expect(room.restart('h', T0 + 3)).toEqual({ ok: true });
+    m.tick(T0 + 4);
+    expect(room.players.has('q')).toBe(false);
+    expect(m.seatedDeviceCount).toBe(2);
+  });
+  it('room codes are trimmed before lookup', () => {
+    const m = new RoomManager();
+    const code = codeOf(m.create(auth('a'), {}, T0));
+    expect(m.join(auth('b'), { roomCode: ` ${code.toLowerCase()} ` }, T0)).toEqual({ ok: true });
   });
   it('reconnecting an unknown device returns undefined', () => {
     expect(new RoomManager().reconnect('ghost', T0)).toBeUndefined();

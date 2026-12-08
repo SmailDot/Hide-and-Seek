@@ -93,6 +93,32 @@ describe('buildRoomState visibility', () => {
     room.tick(RADAR_AT);
     expect(view(room, 'p0', RADAR_ENDS).p1.location).toBeNull();
   });
+  it('referees see anti-cheat flags', () => {
+    const room = scene();
+    move(room, 'p2', 20, T + 5000, 10, true);
+    expect(view(room, 'r0', T + 5000).p2.antiCheatFlag).toBe('MOCK_LOCATION');
+  });
+  it('neither humans nor ghosts see a referee location', () => {
+    const room = scene();
+    expect(view(room, 'p1').r0.location).toBeNull();
+    expect(view(room, 'p0').r0.location).toBeNull();
+  });
+  it('ghosts never see a human out-of-bounds status or deadline', () => {
+    const room = scene();
+    move(room, 'p2', 220, T + 2000);
+    expect(view(room, 'p0', T + 2000).p2).toMatchObject({ isOutOfBounds: false, oobDeadlineMs: null });
+  });
+  it('pausing during a radar reveal hides humans from ghosts and reports no active radar', () => {
+    const room = scene();
+    room.tick(RADAR_AT);
+    room.refereeAction('r0', { action: 'PAUSE' }, RADAR_AT + 1);
+    const state = buildRoomState(room, 'p0', RADAR_AT + 2);
+    expect(state.radarActiveUntilMs).toBeNull();
+    expect(state.players.find((p) => p.playerId === 'p1')?.location).toBeNull();
+  });
+  it('a captured human still sees their own location', () => {
+    expect(view(scene(), 'p3').p3.location).not.toBeNull();
+  });
   it('an ENDED room reports no phase deadline, pause or radar timing', () => {
     const room = scene();
     room.refereeAction('r0', { action: 'END_GAME' }, T + 2000);
