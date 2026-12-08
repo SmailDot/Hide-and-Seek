@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { makeRoom, T0 } from './helpers.js';
+import { makeRoom, startedRoom, T0 } from './helpers.js';
 
 const join = (room: ReturnType<typeof makeRoom>, id: string, asReferee = false, now = T0) =>
   room.join({ deviceId: id, nickname: id.toUpperCase(), platform: 'android' }, asReferee, now);
@@ -19,7 +19,11 @@ describe('Room lobby', () => {
     const room = makeRoom({ players: 30 });
     expect(join(room, 'late')).toMatchObject({ ok: false, errorCode: 'ROOM_FULL' });
   });
-  it.todo('rejects new players once the game started but admits referees');
+  it('rejects new players once the game started but admits referees', () => {
+    const room = startedRoom();
+    expect(join(room, 'late')).toMatchObject({ ok: false, errorCode: 'GAME_ALREADY_STARTED' });
+    expect(join(room, 'ref', true)).toEqual({ ok: true });
+  });
   it('re-joining with a known deviceId reconnects instead of adding a seat', () => {
     const room = makeRoom({ players: 2 });
     room.setConnected('p1', false, T0);
@@ -72,7 +76,10 @@ describe('Room lobby', () => {
     expect(room.updateConfig('p0', { hidingDurationSec: 1 })).toMatchObject({ ok: false, errorCode: 'INVALID_CONFIG' });
     expect(room.config.hidingDurationSec).toBe(180);
   });
-  it.todo('updateConfig: not allowed after start');
+  it('updateConfig: not allowed after start', () => {
+    const room = startedRoom();
+    expect(room.updateConfig('p0', { hidingDurationSec: 60 })).toMatchObject({ ok: false, errorCode: 'GAME_ALREADY_STARTED' });
+  });
   it('a lobby player disconnected for 180 s is removed', () => {
     const room = makeRoom({ players: 2 });
     room.setConnected('p1', false, T0);

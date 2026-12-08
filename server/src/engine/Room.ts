@@ -1,12 +1,20 @@
 import { SpeedTracker } from '../security/antiCheat.js';
+import { CaptureCodes } from '../security/captureCodes.js';
 import type {
-  AckResponse, AntiCheatFlag, ErrorCode, GamePhase, Platform, PlayerLocation, PlayerRole, PlayerStatus,
+  AckResponse, AntiCheatFlag, CaptureCodePayload, CaptureReason, ErrorCode, GameEndReason, GameEndedPayload,
+  GamePhase, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation, PlayerRole, PlayerStatus,
   RoomConfig, ServerEventName,
 } from '../types/protocol.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
 
 export const RECONNECT_GRACE_MS = 180_000;
 export const HOST_TRANSFER_MS = 60_000;
+export const CAPTURE_MAX_DISTANCE_M = 60;
+export const LOCATION_FRESH_MS = 30_000;
+export const GOOD_ACCURACY_M = 50;
+
+const MIN_CONTESTANTS = 2;
+const MS_PER_SECOND = 1000;
 
 export type Effect =
   | { type: 'emit'; to: string[] | 'ALL'; event: ServerEventName; payload: unknown }
@@ -44,8 +52,31 @@ const OK: AckResponse = Object.freeze({ ok: true });
 const fail = (errorCode: ErrorCode, message: string): AckResponse => ({ ok: false, errorCode, message });
 
 const isReferee = (player: Player) => player.role === 'REFEREE';
+const isContestant = (player: Player) => !isReferee(player);
+const isLivingHuman = (player: Player) => player.role === 'HUMAN' && player.status === 'ALIVE';
+const isLivingGhost = (player: Player) => player.role === 'GHOST' && player.status === 'ALIVE';
 const disconnectedFor = (player: Player, now: number) =>
   player.disconnectedAtMs === null ? 0 : now - player.disconnectedAtMs;
+const hasDuplicates = (ids: string[]) => new Set(ids).size !== ids.length;
+
+function shuffled<T>(items: T[], rng: () => number): T[] {
+  const result = [...items];
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [result[i], result[j]] = [result[j], result[i]];
+  }
+  return result;
+}
+
+function endStat(player: Player): PlayerEndStat {
+  return {
+    playerId: player.id, nickname: player.nickname,
+    finalRole: player.role, initialRole: player.initialRole, finalStatus: player.status,
+    captureCount: player.captureCount,
+    survivalSec: Math.round(player.survivalMs / MS_PER_SECOND),
+    distanceMeters: Math.round(player.distanceMeters),
+  };
+}
 
 export class Room {
   phase: GamePhase = 'LOBBY';
@@ -59,8 +90,12 @@ export class Room {
 
   private effects: Effect[] = [];
   private nextJoinOrder = 0;
+  private lastTickMs = 0;
+  private readonly captureCodes: CaptureCodes;
 
-  constructor(readonly code: string, public config: RoomConfig, private readonly rng: () => number = Math.random) {}
+  constructor(readonly code: string, public config: RoomConfig, private readonly rng: () => number = Math.random) {
+    this.captureCodes = new CaptureCodes(rng);
+  }
 
   drainEffects(): Effect[] {
     const drained = this.effects;
@@ -69,7 +104,7 @@ export class Room {
   }
 
   isActive(): boolean {
-    return this.phase === 'HIDING' || this.phase === 'HUNTING' || this.phase === 'PAUSED';
+    return this.isRunning() || this.phase === 'PAUSED';
   }
 
   join(auth: JoinAuth, asReferee: boolean, now: number): AckResponse {
@@ -79,6 +114,7 @@ export class Room {
       this.setConnected(known.id, true, now);
       return OK;
     }
+    if (this.isActive() && !asReferee) return fail('GAME_ALREADY_STARTED', 'only referees may join a running game');
     if (this.players.size >= MAX_ROOM_PLAYERS) return fail('ROOM_FULL', `room holds at most ${MAX_ROOM_PLAYERS}`);
     this.players.set(auth.deviceId, this.newPlayer(auth, asReferee ? 'REFEREE' : 'HUMAN'));
     this.dirty = true;
@@ -90,19 +126,25 @@ export class Room {
     if (!player) return;
     player.isConnected = connected;
     player.disconnectedAtMs = connected ? null : now;
+    if (connected) this.sendCaptureCode(id);
     this.dirty = true;
   }
 
-  leave(id: string, _now: number): void {
+  leave(id: string, now: number): void {
     const player = this.players.get(id);
     if (!player) return;
-    this.players.delete(id);
-    if (player.isHost) this.transferHost();
+    const wasHost = player.isHost;
+    player.isHost = false;
+    if (this.isActive() && isContestant(player)) this.retireFromGame(player);
+    else this.players.delete(id);
+    if (wasHost) this.transferHost();
+    this.endGameIfDecided();
     this.dirty = true;
   }
 
   updateConfig(id: string, patch: unknown): AckResponse {
     if (!this.isHost(id)) return fail('UNAUTHORIZED', 'only the host can change config');
+    if (this.phase !== 'LOBBY') return fail('GAME_ALREADY_STARTED', 'config is locked once the game starts');
     const result = mergeConfig(this.config, patch);
     if (!result.ok) return fail(result.errorCode, result.message);
     this.config = result.config;
@@ -110,9 +152,182 @@ export class Room {
     return OK;
   }
 
+  start(id: string, now: number): AckResponse {
+    if (!this.isHost(id)) return fail('UNAUTHORIZED', 'only the host can start');
+    if (this.phase !== 'LOBBY') return fail('GAME_ALREADY_STARTED', 'game already started');
+    const contestants = this.contestants();
+    if (contestants.length < MIN_CONTESTANTS) {
+      return fail('NOT_ENOUGH_PLAYERS', `need at least ${MIN_CONTESTANTS} non-referee players`);
+    }
+    if (!this.config.geofence) return fail('INVALID_GEOFENCE', 'set a geofence before starting');
+    if (this.config.initialGhostCount >= contestants.length) {
+      return fail('INVALID_CONFIG', 'initialGhostCount must be less than the number of players');
+    }
+    const ghostIds = this.config.allowManualGhostPick
+      ? this.validatedManualGhostPick(contestants)
+      : this.randomGhostPick(contestants);
+    if (!ghostIds) {
+      return fail('INVALID_CONFIG', `selectedGhostIds must name ${this.config.initialGhostCount} distinct players`);
+    }
+
+    for (const player of contestants) this.prepareForRound(player, ghostIds.has(player.id) ? 'GHOST' : 'HUMAN');
+    this.enterHiding(now);
+    for (const human of contestants.filter(isLivingHuman)) this.issueCaptureCode(human.id, now);
+    return OK;
+  }
+
   tick(now: number): void {
     if (this.phase === 'LOBBY') this.removeAbandonedSeats(now);
     if (this.hostNeedsReplacing(now)) this.transferHost();
+    if (this.isRunning()) this.advanceGame(now);
+  }
+
+  captureCodeFor(id: string): CaptureCodePayload | null {
+    const entry = this.captureCodes.get(id);
+    if (!entry) return null;
+    return { qrPayload: `CTAG:${this.code}:${id}:${entry.pin}`, pin4: entry.pin, expiresAtMs: entry.expiresAtMs };
+  }
+
+  private isRunning(): boolean {
+    return this.phase === 'HIDING' || this.phase === 'HUNTING';
+  }
+
+  private emit(to: string[] | 'ALL', event: ServerEventName, payload: unknown): void {
+    this.effects.push({ type: 'emit', to, event, payload });
+  }
+
+  private contestants(): Player[] {
+    return [...this.players.values()].filter(isContestant);
+  }
+
+  private validatedManualGhostPick(contestants: Player[]): Set<string> | null {
+    const selected = this.config.selectedGhostIds ?? [];
+    const contestantIds = new Set(contestants.map((player) => player.id));
+    const isValid = selected.length === this.config.initialGhostCount
+      && !hasDuplicates(selected)
+      && selected.every((id) => contestantIds.has(id));
+    return isValid ? new Set(selected) : null;
+  }
+
+  private randomGhostPick(contestants: Player[]): Set<string> {
+    const ids = shuffled(contestants.map((player) => player.id), this.rng);
+    return new Set(ids.slice(0, this.config.initialGhostCount));
+  }
+
+  private prepareForRound(player: Player, role: PlayerRole): void {
+    Object.assign(player, {
+      role, initialRole: role, status: 'ALIVE',
+      isOutOfBounds: false, oobDeadlineMs: null, antiCheatFlag: 'NONE',
+      captureCount: 0, survivalMs: 0, distanceMeters: 0, speed: new SpeedTracker(),
+    } satisfies Partial<Player>);
+  }
+
+  private enterHiding(now: number): void {
+    this.phase = 'HIDING';
+    this.phaseEndsAtMs = now + this.config.hidingDurationSec * MS_PER_SECOND;
+    this.nextRadarAtMs = null;
+    this.radarActiveUntilMs = null;
+    this.lastTickMs = now;
+    this.dirty = true;
+  }
+
+  private advanceGame(now: number): void {
+    this.accrueSurvival(now);
+    this.rotateDueCaptureCodes(now);
+    if (this.endGameIfDecided()) return;
+    if (this.phase === 'HIDING' && this.isPhaseOver(now)) this.enterHunting(now);
+    if (this.phase === 'HUNTING') this.runHunting(now);
+  }
+
+  private accrueSurvival(now: number): void {
+    const elapsedMs = now - this.lastTickMs;
+    for (const human of this.contestants().filter(isLivingHuman)) human.survivalMs += elapsedMs;
+    this.lastTickMs = now;
+  }
+
+  private isPhaseOver(now: number): boolean {
+    return this.phaseEndsAtMs !== null && now >= this.phaseEndsAtMs;
+  }
+
+  private enterHunting(now: number): void {
+    const radarIntervalMs = this.config.radarIntervalSec * MS_PER_SECOND;
+    this.phase = 'HUNTING';
+    this.phaseEndsAtMs = now + this.config.gameDurationSec * MS_PER_SECOND;
+    this.nextRadarAtMs = this.config.radarFirstPulseImmediate ? now : now + radarIntervalMs;
+    this.dirty = true;
+  }
+
+  private runHunting(now: number): void {
+    if (this.radarActiveUntilMs !== null && now >= this.radarActiveUntilMs) this.endRadarReveal();
+    if (this.nextRadarAtMs !== null && now >= this.nextRadarAtMs) this.pulseRadar(now);
+    if (this.isPhaseOver(now)) this.endGame('TIME_UP');
+  }
+
+  private endRadarReveal(): void {
+    this.radarActiveUntilMs = null;
+    this.dirty = true;
+  }
+
+  private pulseRadar(now: number): void {
+    this.radarActiveUntilMs = now + this.config.radarRevealSec * MS_PER_SECOND;
+    this.nextRadarAtMs = now + this.config.radarIntervalSec * MS_PER_SECOND;
+    this.emit('ALL', 'radar:pulse', { activeUntilMs: this.radarActiveUntilMs });
+    this.dirty = true;
+  }
+
+  private issueCaptureCode(id: string, now: number): void {
+    this.captureCodes.issue(id, now);
+    this.sendCaptureCode(id);
+  }
+
+  private rotateDueCaptureCodes(now: number): void {
+    for (const id of this.captureCodes.rotateDue(now)) this.sendCaptureCode(id);
+  }
+
+  private sendCaptureCode(id: string): void {
+    const payload = this.captureCodeFor(id);
+    if (payload) this.emit([id], 'player:capture_code', payload);
+  }
+
+  private retireFromGame(player: Player): void {
+    if (player.status === 'ALIVE') this.eliminate(player, 'LEFT');
+    player.isConnected = false;
+    player.disconnectedAtMs = null;
+  }
+
+  private eliminate(player: Player, reason: CaptureReason): void {
+    player.status = 'ELIMINATED';
+    this.captureCodes.revoke(player.id);
+    const captured: PlayerCapturedPayload = {
+      victimId: player.id, victimName: player.nickname, captorId: null, captorName: null, reason,
+    };
+    this.emit('ALL', 'player:captured', captured);
+  }
+
+  private endGameIfDecided(): boolean {
+    if (!this.isActive()) return false;
+    const contestants = this.contestants();
+    if (!contestants.some(isLivingHuman)) this.endGame('ALL_HUMANS_CAUGHT');
+    else if (!contestants.some(isLivingGhost)) this.endGame('NO_GHOSTS_LEFT');
+    return this.phase === 'ENDED';
+  }
+
+  private endGame(reason: GameEndReason): void {
+    const contestants = this.contestants();
+    const ended: GameEndedPayload = {
+      winner: contestants.some(isLivingHuman) ? 'HUMAN' : 'GHOST',
+      reason,
+      stats: contestants.map(endStat),
+    };
+    this.phase = 'ENDED';
+    this.pausedPhase = null;
+    this.pausedAtMs = null;
+    this.phaseEndsAtMs = null;
+    this.nextRadarAtMs = null;
+    this.radarActiveUntilMs = null;
+    this.captureCodes.clear();
+    this.emit('ALL', 'game:ended', ended);
+    this.dirty = true;
   }
 
   private newPlayer(auth: JoinAuth, role: PlayerRole): Player {

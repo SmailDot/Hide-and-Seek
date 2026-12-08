@@ -27,5 +27,21 @@ export function makeRoom(o: { players?: number; referees?: number; config?: Part
   return room;
 }
 
-export const emitted = (effects: Effect[], event: ServerEventName) =>
+export function startedRoom(o: { players?: number; referees?: number; ghosts?: string[]; config?: Partial<RoomConfig> } = {}) {
+  const ghosts = o.ghosts ?? ['p0'];
+  const room = makeRoom({ ...o, config: { allowManualGhostPick: true, selectedGhostIds: ghosts, initialGhostCount: ghosts.length, ...o.config } });
+  const res = room.start('p0', T0);
+  if (!res.ok) throw new Error(res.message);
+  room.drainEffects();
+  return room;
+}
+
+export function huntingRoom(o: Parameters<typeof startedRoom>[0] = {}) {
+  const room = startedRoom(o);
+  room.tick(HUNT);
+  room.drainEffects();
+  return room;
+}
+
+export const emitted =(effects: Effect[], event: ServerEventName) =>
   effects.filter((e): e is Extract<Effect, { type: 'emit' }> => e.type === 'emit' && e.event === event);
