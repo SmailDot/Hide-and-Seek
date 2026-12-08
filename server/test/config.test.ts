@@ -44,4 +44,78 @@ describe('mergeConfig', () => {
     ['unknown type', { ...circle, type: 'SQUARE' }],
   ])('rejects fence with %s as INVALID_GEOFENCE', (_name, geofence) => expect(err({ geofence })).toBe('INVALID_GEOFENCE'));
   it('allows clearing the fence back to null', () => expect(err({ geofence: null })).toBe('ok'));
+
+  it.each([
+    ['hidingDurationSec', 30, 900],
+    ['gameDurationSec', 300, 7200],
+    ['radarIntervalSec', 60, 900],
+    ['oobGraceSec', 5, 60],
+    ['maxSpeedKmh', 10, 60],
+    ['initialGhostCount', 1, 29],
+  ])('%s accepts both range ends and rejects just outside', (field, min, max) => {
+    expect(err({ [field]: min })).toBe('ok');
+    expect(err({ [field]: max })).toBe('ok');
+    expect(err({ [field]: min - 1 })).toBe('INVALID_CONFIG');
+    expect(err({ [field]: max + 1 })).toBe('INVALID_CONFIG');
+  });
+  it('radarRevealSec accepts 5 and 60 and rejects 4 and 61', () => {
+    const withReveal = (radarRevealSec: number) => ({ radarIntervalSec: 120, radarRevealSec });
+    expect(err(withReveal(5))).toBe('ok');
+    expect(err(withReveal(60))).toBe('ok');
+    expect(err(withReveal(4))).toBe('INVALID_CONFIG');
+    expect(err(withReveal(61))).toBe('INVALID_CONFIG');
+  });
+  it('rejects Infinity', () => expect(err({ gameDurationSec: Number.POSITIVE_INFINITY })).toBe('INVALID_CONFIG'));
+  it('rejects unknown oobPenalty', () => expect(err({ oobPenalty: 'BAN' })).toBe('INVALID_CONFIG'));
+  it('rejects non-boolean flag', () => expect(err({ allowManualGhostPick: 'yes' })).toBe('INVALID_CONFIG'));
+
+  it.each([
+    ['radius', 100, 2000, 'radiusMeters'],
+    ['buffer', 0, 50, 'bufferMeters'],
+  ])('circle %s accepts both range ends and rejects just outside', (_name, min, max, key) => {
+    const fence = (value: number) => ({ geofence: { ...circle, [key]: value } });
+    expect(err(fence(min))).toBe('ok');
+    expect(err(fence(max))).toBe('ok');
+    expect(err(fence(min - 1))).toBe('INVALID_GEOFENCE');
+    expect(err(fence(max + 1))).toBe('INVALID_GEOFENCE');
+  });
+  it('polygon accepts 3 and 20 vertices and rejects 21', () => {
+    const ring = (count: number) => ({
+      geofence: {
+        type: 'POLYGON', bufferMeters: 15,
+        vertices: Array.from({ length: count }, (_, i) => {
+          const angle = (2 * Math.PI * i) / count;
+          return { lat: Math.sin(angle), lng: Math.cos(angle) };
+        }),
+      },
+    });
+    expect(err(ring(3))).toBe('ok');
+    expect(err(ring(20))).toBe('ok');
+    expect(err(ring(21))).toBe('INVALID_GEOFENCE');
+  });
+  it('rejects a zero-area polygon of collinear points', () => {
+    const vertices = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }];
+    const line = { type: 'POLYGON', bufferMeters: 15, vertices };
+    expect(err({ geofence: line })).toBe('INVALID_GEOFENCE');
+  });
+
+  describe('geofence sanitising', () => {
+    const storedFence = (geofence: unknown) => {
+      const r = mergeConfig(DEFAULT_CONFIG, { geofence });
+      return r.ok ? r.config.geofence : r;
+    };
+    it('keeps only circle fields', () => {
+      const dirty = { ...circle, center: { lat: 25, lng: 121, x: 'junk' }, vertices: 'nope', evil: 'x' };
+      expect(storedFence(dirty)).toEqual(circle);
+    });
+    it('keeps only polygon fields', () => {
+      const dirty = {
+        type: 'POLYGON', bufferMeters: 15, evil: 'x', center: 'nope', radiusMeters: 'nope',
+        vertices: [{ lat: 0, lng: 0, z: 1 }, { lat: 0, lng: 1, z: 1 }, { lat: 1, lng: 0, z: 1 }],
+      };
+      expect(storedFence(dirty)).toEqual({
+        type: 'POLYGON', bufferMeters: 15, vertices: [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 1, lng: 0 }],
+      });
+    });
+  });
 });

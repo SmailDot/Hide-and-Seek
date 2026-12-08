@@ -30,7 +30,8 @@ function distanceToSegmentMeters(point: LatLng, segmentStart: LatLng, segmentEnd
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const lengthSquared = dx * dx + dy * dy;
-  const closestFraction = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1, -(start.x * dx + start.y * dy) / lengthSquared));
+  const projectionOntoSegment = -(start.x * dx + start.y * dy) / lengthSquared;
+  const closestFraction = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1, projectionOntoSegment));
   return Math.hypot(start.x + closestFraction * dx, start.y + closestFraction * dy);
 }
 
@@ -96,7 +97,9 @@ export function polygonSelfIntersects(vertices: LatLng[]): boolean {
     for (let j = i + 1; j < count; j++) {
       const sharesVertex = j === i + 1 || (i === 0 && j === count - 1);
       if (sharesVertex) continue;
-      if (segmentsIntersect(vertices[i], vertices[(i + 1) % count], vertices[j], vertices[(j + 1) % count])) return true;
+      const [a, b] = [vertices[i], vertices[(i + 1) % count]];
+      const [c, d] = [vertices[j], vertices[(j + 1) % count]];
+      if (segmentsIntersect(a, b, c, d)) return true;
     }
   }
   return false;
