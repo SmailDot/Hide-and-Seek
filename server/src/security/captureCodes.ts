@@ -42,19 +42,19 @@ export class CaptureCodes {
     return null;
   }
 
-  get(id: string) {
+  get(id: string): CodeEntry | undefined {
     return this.entries.get(id);
   }
 
-  revoke(id: string) {
+  revoke(id: string): void {
     this.entries.delete(id);
   }
 
-  clear() {
+  clear(): void {
     this.entries.clear();
   }
 
-  shift(deltaMs: number) {
+  shift(deltaMs: number): void {
     for (const entry of this.entries.values()) {
       entry.expiresAtMs += deltaMs;
       if (entry.prev) entry.prev.validUntilMs += deltaMs;

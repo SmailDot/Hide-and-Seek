@@ -17,13 +17,13 @@ interface SpeedReading {
   exceeded: boolean;
 }
 
-const IGNORED_FIX: SpeedReading = { speedKmh: null, exceeded: false };
+const IGNORED_FIX: Readonly<SpeedReading> = Object.freeze({ speedKmh: null, exceeded: false });
 
 export class SpeedTracker {
   private lastAccepted: Fix | null = null;
   private strikes = 0;
 
-  feed(point: LatLng, accuracy: number, timeMs: number, maxKmh: number): SpeedReading {
+  feed(point: LatLng, accuracy: number, timeMs: number, maxKmh: number): Readonly<SpeedReading> {
     if (accuracy > MAX_ACCURACY_METERS) return IGNORED_FIX;
     if (!this.lastAccepted) {
       this.lastAccepted = { point, timeMs };
