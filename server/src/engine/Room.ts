@@ -9,6 +9,7 @@ import type {
 import { type CaptureCode, parseCaptureCode } from './captureCode.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
 import { haversineMeters, isOutsideFence } from './geo.js';
+import { RoundClock, roundTimingOf, shiftedBy } from './RoundClock.js';
 
 export const RECONNECT_GRACE_MS = 180_000;
 export const HOST_TRANSFER_MS = 60_000;
@@ -59,7 +60,6 @@ export interface Player {
 const OK: AckResponse = Object.freeze({ ok: true });
 const fail = (errorCode: ErrorCode, message: string): AckResponse => ({ ok: false, errorCode, message });
 
-const isRunningPhase = (phase: GamePhase): phase is 'HIDING' | 'HUNTING' => phase === 'HIDING' || phase === 'HUNTING';
 const isReferee = (player: Player) => player.role === 'REFEREE';
 const mayUseRefereeAction = (actor: Player, action: RefereeAction) =>
   isReferee(actor) || (actor.isHost && HOST_PLAYER_ACTIONS.has(action));
@@ -80,7 +80,6 @@ const expiredBeforeGameEnd = (deadlineMs: number | null, now: number, gameEndsAt
   deadlineMs !== null && deadlineMs <= now && deadlineMs < gameEndsAtMs;
 const reconnectDeadline = (player: Player) =>
   player.disconnectedAtMs === null ? null : player.disconnectedAtMs + RECONNECT_GRACE_MS;
-const shiftedBy = (timeMs: number | null, deltaMs: number) => (timeMs === null ? null : timeMs + deltaMs);
 const disconnectClockAfterPause = (player: Player, pausedMs: number, resumedAtMs: number) =>
   player.disconnectedAtMs === null ? null : Math.min(player.disconnectedAtMs + pausedMs, resumedAtMs);
 
@@ -104,18 +103,12 @@ function endStat(player: Player): PlayerEndStat {
 }
 
 export class Room {
-  phase: GamePhase = 'LOBBY';
-  pausedPhase: 'HIDING' | 'HUNTING' | null = null;
-  pausedAtMs: number | null = null;
-  phaseEndsAtMs: number | null = null;
-  nextRadarAtMs: number | null = null;
-  radarActiveUntilMs: number | null = null;
   readonly players = new Map<string, Player>();
   dirty = false;
 
   private effects: Effect[] = [];
   private nextJoinOrder = 0;
-  private lastTickMs = 0;
+  private readonly clock = new RoundClock();
   private readonly captureCodes: CaptureCodes;
   private readonly captureFailures = new FailureLimiter();
   private readonly refereeActionHandlers = new Map<RefereeAction, RefereeActionHandler>([
@@ -132,6 +125,13 @@ export class Room {
     this.captureCodes = new CaptureCodes(rng);
   }
 
+  get phase(): GamePhase { return this.clock.phase; }
+  get pausedPhase(): 'HIDING' | 'HUNTING' | null { return this.clock.pausedPhase; }
+  get pausedAtMs(): number | null { return this.clock.pausedAtMs; }
+  get phaseEndsAtMs(): number | null { return this.clock.phaseEndsAtMs; }
+  get nextRadarAtMs(): number | null { return this.clock.nextRadarAtMs; }
+  get radarActiveUntilMs(): number | null { return this.clock.radarActiveUntilMs; }
+
   drainEffects(): Effect[] {
     const drained = this.effects;
     this.effects = [];
@@ -139,7 +139,7 @@ export class Room {
   }
 
   isActive(): boolean {
-    return this.isRunning() || this.phase === 'PAUSED';
+    return this.clock.isActive();
   }
 
   join(auth: JoinAuth, asReferee: boolean, now: number): AckResponse {
@@ -279,7 +279,7 @@ export class Room {
     if (this.phase !== 'ENDED') return fail('INVALID_ACTION', 'restart is only possible after the game ends');
     for (const absentee of this.contestants().filter((player) => !player.isConnected)) this.players.delete(absentee.id);
     for (const player of this.contestants()) this.prepareForRound(player, 'HUMAN');
-    this.phase = 'LOBBY';
+    this.clock.returnToLobby();
     this.dirty = true;
     return OK;
   }
@@ -323,7 +323,7 @@ export class Room {
     if (target.isOutOfBounds) this.liftOutOfBounds(target);
     target.role = 'HUMAN';
     target.status = 'ALIVE';
-    this.issueCaptureCode(target.id, this.gameClock(now));
+    this.issueCaptureCode(target.id, this.clock.gameTimeAt(now));
     this.endGameIfDecided();
     this.dirty = true;
     return OK;
@@ -338,12 +338,9 @@ export class Room {
   }
 
   private pause(actor: Player, now: number): AckResponse {
-    const phase = this.phase;
-    if (!isRunningPhase(phase)) return fail('INVALID_ACTION', 'only a running game can be paused');
+    if (!this.isRunning()) return fail('INVALID_ACTION', 'only a running game can be paused');
     this.accrueSurvival(now);
-    this.pausedPhase = phase;
-    this.pausedAtMs = now;
-    this.phase = 'PAUSED';
+    this.clock.pause(now);
     this.announcePause(actor, true, now);
     this.dirty = true;
     return OK;
@@ -351,26 +348,19 @@ export class Room {
 
   private resume(actor: Player, now: number): AckResponse {
     if (this.phase !== 'PAUSED') return fail('INVALID_ACTION', 'the game is not paused');
-    this.shiftClocks(now - this.pausedAtMs!, now);
-    this.phase = this.pausedPhase!;
-    this.pausedPhase = null;
-    this.pausedAtMs = null;
+    this.shiftPlayerDeadlines(this.clock.resume(now), now);
     for (const human of this.contestants().filter(isLivingHuman)) this.sendCaptureCode(human.id);
     this.announcePause(actor, false, now);
     this.dirty = true;
     return OK;
   }
 
-  private shiftClocks(deltaMs: number, now: number): void {
-    this.phaseEndsAtMs = shiftedBy(this.phaseEndsAtMs, deltaMs);
-    this.nextRadarAtMs = shiftedBy(this.nextRadarAtMs, deltaMs);
-    this.radarActiveUntilMs = shiftedBy(this.radarActiveUntilMs, deltaMs);
-    this.lastTickMs += deltaMs;
+  private shiftPlayerDeadlines(pausedMs: number, now: number): void {
     for (const player of this.players.values()) {
-      player.oobDeadlineMs = shiftedBy(player.oobDeadlineMs, deltaMs);
-      player.disconnectedAtMs = disconnectClockAfterPause(player, deltaMs, now);
+      player.oobDeadlineMs = shiftedBy(player.oobDeadlineMs, pausedMs);
+      player.disconnectedAtMs = disconnectClockAfterPause(player, pausedMs, now);
     }
-    this.captureCodes.shift(deltaMs);
+    this.captureCodes.shift(pausedMs);
   }
 
   private announcePause(actor: Player, paused: boolean, now: number): void {
@@ -385,16 +375,12 @@ export class Room {
     return OK;
   }
 
-  private gameClock(now: number): number {
-    return this.pausedAtMs ?? now;
-  }
-
   private settleSurvival(now: number): void {
     if (this.isRunning()) this.accrueSurvival(now);
   }
 
   private isRunning(): boolean {
-    return isRunningPhase(this.phase);
+    return this.clock.isRunning();
   }
 
   private emit(to: string[] | 'ALL', event: ServerEventName, payload: unknown): void {
@@ -429,11 +415,7 @@ export class Room {
   }
 
   private enterHiding(now: number): void {
-    this.phase = 'HIDING';
-    this.phaseEndsAtMs = now + this.config.hidingDurationSec * MS_PER_SECOND;
-    this.nextRadarAtMs = null;
-    this.radarActiveUntilMs = null;
-    this.lastTickMs = now;
+    this.clock.startRound(now, roundTimingOf(this.config));
     this.dirty = true;
   }
 
@@ -442,61 +424,24 @@ export class Room {
     this.penaliseGraceOverstays(now);
     this.eliminateAbandonedSeats(now);
     if (this.endGameIfDecided()) return;
-    if (this.phase === 'HIDING' && this.isPhaseOver(now)) this.enterHunting();
-    if (this.phase === 'HUNTING' && this.isPhaseOver(now)) {
+    if (this.clock.enterHuntingIfDue(now)) this.dirty = true;
+    if (this.phase === 'HUNTING' && this.clock.isPhaseOver(now)) {
       this.endGame('TIME_UP');
       return;
     }
     this.rotateDueCaptureCodes(now);
-    if (this.phase === 'HUNTING') this.runRadar(now);
+    this.runRadar(now);
   }
 
   private accrueSurvival(now: number): void {
-    const accruedUntilMs = this.phase === 'HUNTING' ? Math.min(now, this.phaseEndsAtMs ?? now) : now;
-    const elapsedMs = accruedUntilMs - this.lastTickMs;
+    const elapsedMs = this.clock.advanceSurvival(now);
     for (const human of this.contestants().filter(isLivingHuman)) human.survivalMs += elapsedMs;
-    this.lastTickMs = accruedUntilMs;
-  }
-
-  private isPhaseOver(now: number): boolean {
-    return this.phaseEndsAtMs !== null && now >= this.phaseEndsAtMs;
-  }
-
-  private enterHunting(): void {
-    const huntStartMs = this.phaseEndsAtMs!;
-    this.phase = 'HUNTING';
-    this.phaseEndsAtMs = huntStartMs + this.config.gameDurationSec * MS_PER_SECOND;
-    this.nextRadarAtMs = this.config.radarFirstPulseImmediate ? huntStartMs : huntStartMs + this.radarIntervalMs();
-    this.dirty = true;
-  }
-
-  private radarIntervalMs(): number {
-    return this.config.radarIntervalSec * MS_PER_SECOND;
   }
 
   private runRadar(now: number): void {
-    if (this.radarActiveUntilMs !== null && now >= this.radarActiveUntilMs) this.endRadarReveal();
-    if (this.nextRadarAtMs !== null && now >= this.nextRadarAtMs) this.pulseRadar(this.latestDueRadarSlot(now), now);
-  }
-
-  private latestDueRadarSlot(now: number): number {
-    const scheduledAtMs = this.nextRadarAtMs!;
-    const missedSlots = Math.floor((now - scheduledAtMs) / this.radarIntervalMs());
-    return scheduledAtMs + missedSlots * this.radarIntervalMs();
-  }
-
-  private endRadarReveal(): void {
-    this.radarActiveUntilMs = null;
-    this.dirty = true;
-  }
-
-  private pulseRadar(slotAtMs: number, now: number): void {
-    const activeUntilMs = slotAtMs + this.config.radarRevealSec * MS_PER_SECOND;
-    this.nextRadarAtMs = slotAtMs + this.radarIntervalMs();
-    this.dirty = true;
-    if (activeUntilMs <= now) return;
-    this.radarActiveUntilMs = activeUntilMs;
-    this.emit('ALL', 'radar:pulse', { activeUntilMs });
+    const radar = this.clock.advanceRadar(now);
+    if (radar.changed) this.dirty = true;
+    if (radar.revealedUntilMs !== null) this.emit('ALL', 'radar:pulse', { activeUntilMs: radar.revealedUntilMs });
   }
 
   private issueCaptureCode(id: string, now: number): void {
@@ -516,7 +461,7 @@ export class Room {
   private captureRefusalFor(ghost: Player, now: number): AckResponse | null {
     if (this.phase === 'HIDING') return fail('CAPTURE_LOCKED_IN_HIDING', 'capture opens when the hunt begins');
     if (this.phase === 'PAUSED') return fail('GAME_PAUSED', 'game is paused');
-    if (this.phase !== 'HUNTING' || this.isPhaseOver(now)) return fail('UNAUTHORIZED', 'capture is only possible while hunting');
+    if (this.phase !== 'HUNTING' || this.clock.isPhaseOver(now)) return fail('UNAUTHORIZED', 'capture is only possible while hunting');
     if (isMockFlagged(ghost)) return fail('MOCK_LOCATION_DETECTED', 'mock-location players cannot capture');
     if (ghost.isOutOfBounds) return fail('OUT_OF_BOUNDS', 'return to the play area to capture');
     if (this.captureFailures.isLocked(ghost.id, now)) return fail('RATE_LIMITED', 'too many wrong codes, wait 30 s');
@@ -642,25 +587,20 @@ export class Room {
   }
 
   private penaliseGraceOverstays(now: number): void {
-    const gameEndsAtMs = this.gameEndsAtMs();
+    const gameEndsAtMs = this.clock.gameEndsAtMs();
     for (const human of this.contestants().filter(isLivingHuman)) {
       if (expiredBeforeGameEnd(human.oobDeadlineMs, now, gameEndsAtMs)) this.applyOobPenalty(human);
     }
   }
 
   private eliminateAbandonedSeats(now: number): void {
-    const gameEndsAtMs = this.gameEndsAtMs();
+    const gameEndsAtMs = this.clock.gameEndsAtMs();
     for (const player of this.contestants().filter((contestant) => contestant.status === 'ALIVE')) {
       if (expiredBeforeGameEnd(reconnectDeadline(player), now, gameEndsAtMs)) {
         this.eliminate(player, 'DISCONNECTED');
         this.dirty = true;
       }
     }
-  }
-
-  private gameEndsAtMs(): number {
-    const huntingMs = this.config.gameDurationSec * MS_PER_SECOND;
-    return this.phase === 'HIDING' ? this.phaseEndsAtMs! + huntingMs : this.phaseEndsAtMs!;
   }
 
   private applyOobPenalty(human: Player): void {
@@ -684,12 +624,7 @@ export class Room {
       reason,
       stats: contestants.map(endStat),
     };
-    this.phase = 'ENDED';
-    this.pausedPhase = null;
-    this.pausedAtMs = null;
-    this.phaseEndsAtMs = null;
-    this.nextRadarAtMs = null;
-    this.radarActiveUntilMs = null;
+    this.clock.end();
     this.captureCodes.clear();
     this.emit('ALL', 'game:ended', ended);
     this.dirty = true;
