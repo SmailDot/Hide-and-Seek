@@ -82,25 +82,68 @@ const segmentsIntersect = (a: LatLng, b: LatLng, c: LatLng, d: LatLng) =>
   || liesOnSegment(c, a, b) || liesOnSegment(d, a, b)
   || liesOnSegment(a, c, d) || liesOnSegment(b, c, d);
 
-export function hasNegligibleArea(vertices: LatLng[]): boolean {
-  const planar = vertices.map((vertex) => projectToMeters(vertex, vertices[0]));
-  const doubledArea = planar.reduce((sum, a, i) => {
+const projectPolygon = (vertices: LatLng[]) => vertices.map((vertex) => projectToMeters(vertex, vertices[0]));
+
+const doubledSignedArea = (planar: PlanarPoint[]) =>
+  planar.reduce((sum, a, i) => {
     const b = planar[(i + 1) % planar.length];
     return sum + (a.x * b.y - b.x * a.y);
   }, 0);
-  return Math.abs(doubledArea) / 2 < MIN_FENCE_AREA_SQ_METERS;
+
+export function hasNegligibleArea(vertices: LatLng[]): boolean {
+  return Math.abs(doubledSignedArea(projectPolygon(vertices))) / 2 < MIN_FENCE_AREA_SQ_METERS;
 }
 
+const cross = (origin: PlanarPoint, a: PlanarPoint, b: PlanarPoint) =>
+  (a.x - origin.x) * (b.y - origin.y) - (a.y - origin.y) * (b.x - origin.x);
+
+const fractionAlongEdge = (point: PlanarPoint, start: PlanarPoint, end: PlanarPoint) => {
+  const dx = end.x - start.x;
+  const dy = end.y - start.y;
+  return ((point.x - start.x) * dx + (point.y - start.y) * dy) / (dx * dx + dy * dy);
+};
+
+const pointAlongEdge = (start: PlanarPoint, end: PlanarPoint, fraction: number): PlanarPoint =>
+  ({ x: start.x + fraction * (end.x - start.x), y: start.y + fraction * (end.y - start.y) });
+
+const planarDistance = (a: PlanarPoint, b: PlanarPoint) => Math.hypot(a.x - b.x, a.y - b.y);
+
+const runOpposite = (aStart: PlanarPoint, aEnd: PlanarPoint, bStart: PlanarPoint, bEnd: PlanarPoint) => {
+  const dot = (aEnd.x - aStart.x) * (bEnd.x - bStart.x) + (aEnd.y - aStart.y) * (bEnd.y - bStart.y);
+  return dot / (planarDistance(aStart, aEnd) * planarDistance(bStart, bEnd)) < -Math.SQRT1_2;
+};
+
 export function narrowestWidthMeters(vertices: LatLng[]): number {
-  const count = vertices.length;
+  const ring = projectPolygon(vertices);
+  const count = ring.length;
+  const vertexAt = (index: number) => ring[(index + count) % count];
+  const orientation = Math.sign(doubledSignedArea(ring));
+
+  const facesAcrossInterior = (point: PlanarPoint, start: PlanarPoint, end: PlanarPoint) =>
+    (orientation * cross(start, end, point)) / planarDistance(start, end) > TOUCH_TOLERANCE_METERS;
+  const isReflex = (index: number) => facesAcrossInterior(vertexAt(index), vertexAt(index - 1), vertexAt(index + 1));
+  const hasEdgeRunningOpposite = (v: number, start: PlanarPoint, end: PlanarPoint) =>
+    runOpposite(vertexAt(v - 1), ring[v], start, end) || runOpposite(ring[v], vertexAt(v + 1), start, end);
+
+  const widthAcross = (v: number, e: number) => {
+    const [point, start, end] = [ring[v], vertexAt(e), vertexAt(e + 1)];
+    if (!facesAcrossInterior(point, start, end)) return Infinity;
+    const fraction = fractionAlongEdge(point, start, end);
+    const footFallsOnEdge = fraction >= 0 && fraction <= 1;
+    const nearestEndpoint = fraction < 0 ? e : e + 1;
+    const leavesVertexAcross = isReflex(v) || hasEdgeRunningOpposite(v, start, end);
+    const reachesAcross = footFallsOnEdge ? leavesVertexAcross : isReflex(nearestEndpoint);
+    if (!reachesAcross) return Infinity;
+    return planarDistance(point, pointAlongEdge(start, end, clampToUnit(fraction)));
+  };
+
   let narrowest = Infinity;
-  vertices.forEach((vertex, v) => {
+  for (let v = 0; v < count; v++) {
     for (let e = 0; e < count; e++) {
       const edgeTouchesVertex = e === v || (e + 1) % count === v;
-      if (edgeTouchesVertex) continue;
-      narrowest = Math.min(narrowest, distanceToSegmentMeters(vertex, vertices[e], vertices[(e + 1) % count]));
+      if (!edgeTouchesVertex) narrowest = Math.min(narrowest, widthAcross(v, e));
     }
-  });
+  }
   return narrowest;
 }
 

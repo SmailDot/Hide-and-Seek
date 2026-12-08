@@ -88,8 +88,8 @@ describe('degenerate polygons at real-world coordinates', () => {
   });
 });
 
-describe('narrowestWidthMeters (vertex to non-adjacent edge, near Taipei)', () => {
-  it.each([
+describe('narrowestWidthMeters (vertex across the interior to a non-adjacent edge, near Taipei)', () => {
+  const widthCases = [
     ['1 km x 1.1 m strip', 1.1, rectangleNearTaipei(1000, 1.1)],
     ['200 m x 19.9 m rectangle', 19.9, rectangleNearTaipei(200, 19.9)],
     ['200 m x 20.1 m rectangle', 20.1, rectangleNearTaipei(200, 20.1)],
@@ -102,7 +102,33 @@ describe('narrowestWidthMeters (vertex to non-adjacent edge, near Taipei)', () =
     ]],
     ['sliver triangle', 5, [nearTaipei(0, 0), nearTaipei(1000, 0), nearTaipei(500, 5)]],
     ['fat 300-400-500 m triangle (shortest altitude)', 240, [nearTaipei(0, 0), nearTaipei(300, 0), nearTaipei(0, 400)]],
-  ])('%s is %s m wide at its narrowest', (_name, expectedMeters, vertices) => {
-    expect(narrowestWidthMeters(vertices)).toBeCloseTo(expectedMeters, 1);
+  ] as const;
+  it.each(widthCases)('%s is %s m wide at its narrowest', (_name, expectedMeters, vertices) => {
+    expect(narrowestWidthMeters([...vertices])).toBeCloseTo(expectedMeters, 1);
+  });
+  it.each(widthCases)('%s is %s m wide when wound the other way', (_name, expectedMeters, vertices) => {
+    expect(narrowestWidthMeters([...vertices].reverse())).toBeCloseTo(expectedMeters, 1);
+  });
+});
+
+describe('narrowestWidthMeters does not depend on how the fence is rotated', () => {
+  const rotated = (points: readonly (readonly [number, number])[], degrees: number) => {
+    const radians = (degrees * Math.PI) / 180;
+    return points.map(([east, north]) =>
+      nearTaipei(east * Math.cos(radians) - north * Math.sin(radians), east * Math.sin(radians) + north * Math.cos(radians)));
+  };
+  const everyDegree = Array.from({ length: 180 }, (_, degrees) => degrees);
+  const mismeasuredAngles = (points: readonly (readonly [number, number])[], expectedMeters: number) =>
+    everyDegree.filter((degrees) => {
+      const vertices = rotated(points, degrees);
+      return [vertices, [...vertices].reverse()].some((ring) => Math.abs(narrowestWidthMeters(ring) - expectedMeters) > 0.05);
+    });
+
+  it('a 200 m x 19.9 m rectangle measures 19.9 m at every rotation and winding', () => {
+    expect(mismeasuredAngles([[0, 0], [200, 0], [200, 19.9], [0, 19.9]], 19.9)).toEqual([]);
+  });
+  it('a 300 m square traced with collinear extra vertices measures 300 m at every rotation and winding', () => {
+    const traced = [[0, 0], [150, 0], [300, 0], [300, 100], [300, 108], [300, 300], [0, 300]] as const;
+    expect(mismeasuredAngles(traced, 300)).toEqual([]);
   });
 });

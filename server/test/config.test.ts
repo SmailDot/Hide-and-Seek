@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG, mergeConfig } from '../src/engine/config.js';
-import { rectangleNearTaipei } from './helpers.js';
+import { nearTaipei, rectangleNearTaipei } from './helpers.js';
 import { narrowestWidthMeters } from '../src/engine/geo.js';
+import type { LatLng } from '../src/types/protocol.js';
 
 const circle = { type: 'CIRCLE', center: { lat: 25, lng: 121 }, radiusMeters: 300, bufferMeters: 15 };
 const err = (patch: unknown) => {
@@ -121,6 +122,43 @@ describe('mergeConfig', () => {
   it('accepts a polygon just over 20 m wide', () => {
     const wide = { type: 'POLYGON', bufferMeters: 15, vertices: rectangleNearTaipei(200, 20.1) };
     expect(err({ geofence: wide })).toBe('ok');
+  });
+
+  describe('wide fences traced with closely spaced vertices', () => {
+    const cornerRadius = 12.8;
+    const quarterArc = (centerEast: number, centerNorth: number, fromDegrees: number, toDegrees: number) =>
+      Array.from({ length: 5 }, (_, i) => {
+        const radians = ((fromDegrees + ((toDegrees - fromDegrees) * i) / 4) * Math.PI) / 180;
+        return nearTaipei(centerEast + cornerRadius * Math.cos(radians), centerNorth + cornerRadius * Math.sin(radians));
+      });
+    const tracedFences = [
+      ['a 300 m square with extra vertices along its sides', [
+        nearTaipei(0, 0), nearTaipei(150, 0), nearTaipei(300, 0), nearTaipei(300, 100), nearTaipei(300, 108),
+        nearTaipei(300, 300), nearTaipei(0, 300),
+      ]],
+      ['a 300 m square with an extra vertex 10 m from a corner', [
+        nearTaipei(0, 0), nearTaipei(300, 0), nearTaipei(300, 10), nearTaipei(300, 300), nearTaipei(0, 300),
+      ]],
+      ['a hand-traced 300 m quadrilateral with a vertex 10 m from its 91° corner', [
+        nearTaipei(0, 0), nearTaipei(300, 0), nearTaipei(300.2, 10), nearTaipei(305, 300), nearTaipei(0, 300),
+      ]],
+      ['a 300 m square with a small V-shaped dent in one side', [
+        nearTaipei(0, 0), nearTaipei(140, 0), nearTaipei(145, 8), nearTaipei(150, 0), nearTaipei(300, 0),
+        nearTaipei(300, 300), nearTaipei(0, 300),
+      ]],
+      ['a 300 m square with one corner rounded by vertices 5 m apart', [
+        nearTaipei(0, 0), nearTaipei(300, 0), ...quarterArc(300 - cornerRadius, 300 - cornerRadius, 0, 90), nearTaipei(0, 300),
+      ]],
+      ['an L-shape with 100 m arms and its inner corner rounded by vertices 5 m apart', [
+        nearTaipei(0, 0), nearTaipei(300, 0), nearTaipei(300, 100),
+        ...quarterArc(100 + cornerRadius, 100 + cornerRadius, 270, 180), nearTaipei(100, 300), nearTaipei(0, 300),
+      ]],
+    ] as const;
+    const fence = (vertices: readonly LatLng[]) => ({ geofence: { type: 'POLYGON', bufferMeters: 15, vertices } });
+    it.each(tracedFences)('accepts %s', (_name, vertices) => expect(err(fence(vertices))).toBe('ok'));
+    it.each(tracedFences)('accepts %s wound the other way', (_name, vertices) => {
+      expect(err(fence([...vertices].reverse()))).toBe('ok');
+    });
   });
 
   describe('geofence sanitising', () => {
