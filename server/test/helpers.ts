@@ -47,5 +47,5 @@ export function move(room: Room, id: string, north: number, now: number, accurac
   room.updateLocation(id, { ...at(north), accuracy, isMock, timestampMs: now }, now);
 }
 
-export const emitted =(effects: Effect[], event: ServerEventName) =>
+export const emitted = (effects: Effect[], event: ServerEventName) =>
   effects.filter((e): e is Extract<Effect, { type: 'emit' }> => e.type === 'emit' && e.event === event);

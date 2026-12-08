@@ -153,7 +153,7 @@ describe('Room location: additional guarantees', () => {
     room.drainEffects();
     room.tick(T0 + 16_000);
     const fx = room.drainEffects();
-    expect(fx.map((e) => (e.type === 'emit' ? e.event : e.type))).toEqual(['player:captured', 'game:ended']);
+    expect(fx.map((e) => (e.type === 'emit' ? e.event : e.type))).toEqual(['player:oob_warning', 'player:captured', 'game:ended']);
     expect(emitted(fx, 'game:ended')[0].payload).toMatchObject({ winner: 'GHOST', reason: 'ALL_HUMANS_CAUGHT' });
   });
   it('an OOB deadline landing on the time-up tick lets time-up win and emits only game:ended', () => {
@@ -200,5 +200,96 @@ describe('Room location: additional guarantees', () => {
     move(room, 'p1', 10, HUNT + 3000);
     move(room, 'p1', 20, HUNT + 5000, 40);
     expect(room.players.get('p1')?.location?.speedKmh).toBeCloseTo(18, 0);
+  });
+});
+
+describe('Room location: review fixes', () => {
+  const GAME_END = HUNT + 1_800_000;
+  const pickP0AsGhost = { allowManualGhostPick: true, selectedGhostIds: ['p0'], initialGhostCount: 1 };
+  const clearedWarningTo = (id: string) =>
+    ({ type: 'emit', to: [id], event: 'player:oob_warning', payload: { isOutOfBounds: false, deadlineMs: null } });
+
+  it('a mock flag raised in the lobby survives the game start', () => {
+    const room = makeRoom({ config: pickP0AsGhost });
+    move(room, 'p1', 10, T0 + 1000, 10, true);
+    room.start('p0', T0 + 2000);
+    move(room, 'p1', 50, T0 + 3000);
+    expect(room.players.get('p1')).toMatchObject({ antiCheatFlag: 'MOCK_LOCATION', location: null });
+  });
+  it('a late tick still applies an OOB deadline that fell before the game end', () => {
+    const room = huntingRoom({ players: 2 });
+    move(room, 'p1', 220, GAME_END - 25_000);
+    room.drainEffects();
+    room.tick(GAME_END + 1000);
+    expect(room.players.get('p1')).toMatchObject({ role: 'GHOST', status: 'ALIVE' });
+    expect(emitted(room.drainEffects(), 'game:ended')[0].payload).toMatchObject({ winner: 'GHOST', reason: 'ALL_HUMANS_CAUGHT' });
+  });
+  it('the CONVERT_TO_GHOST penalty tells the player the OOB warning is over', () => {
+    const room = startedRoom({ players: 3 });
+    move(room, 'p1', 220, T0 + 1000);
+    room.drainEffects();
+    room.tick(T0 + 16_000);
+    expect(emitted(room.drainEffects(), 'player:oob_warning')).toEqual([clearedWarningTo('p1')]);
+  });
+  it('the ELIMINATE penalty clears OOB and tells the player the warning is over', () => {
+    const room = startedRoom({ players: 3, config: { oobPenalty: 'ELIMINATE' } });
+    move(room, 'p1', 220, T0 + 1000);
+    room.drainEffects();
+    room.tick(T0 + 16_000);
+    expect(room.players.get('p1')).toMatchObject({ isOutOfBounds: false, oobDeadlineMs: null });
+    expect(emitted(room.drainEffects(), 'player:oob_warning')).toEqual([clearedWarningTo('p1')]);
+  });
+  it('leaving while out of bounds clears OOB and tells the player the warning is over', () => {
+    const room = startedRoom({ players: 3 });
+    move(room, 'p1', 220, T0 + 1000);
+    room.drainEffects();
+    room.leave('p1', T0 + 2000);
+    expect(room.players.get('p1')).toMatchObject({ status: 'ELIMINATED', isOutOfBounds: false, oobDeadlineMs: null });
+    expect(emitted(room.drainEffects(), 'player:oob_warning')).toEqual([clearedWarningTo('p1')]);
+  });
+  it('leaving while in bounds sends no OOB warning', () => {
+    const room = startedRoom({ players: 3 });
+    room.leave('p1', T0 + 2000);
+    expect(emitted(room.drainEffects(), 'player:oob_warning')).toEqual([]);
+  });
+  it('referees are never speed-flagged', () => {
+    const room = huntingRoom({ referees: 1 });
+    move(room, 'r0', 0, HUNT + 1000);
+    move(room, 'r0', 100, HUNT + 3000);
+    move(room, 'r0', 200, HUNT + 5000);
+    expect(room.players.get('r0')?.antiCheatFlag).toBe('NONE');
+    expect(emitted(room.drainEffects(), 'anticheat:alert')).toEqual([]);
+  });
+  it('the first in-game fix does not add distance from a lobby fix', () => {
+    const room = makeRoom({ config: pickP0AsGhost });
+    move(room, 'p1', 0, T0 + 1000);
+    room.start('p0', T0 + 2000);
+    move(room, 'p1', 30, T0 + 20_000);
+    expect(room.players.get('p1')?.distanceMeters).toBe(0);
+  });
+  it('does not accumulate distance while paused', () => {
+    const room = huntingRoom();
+    move(room, 'p1', 0, HUNT + 1000);
+    room.phase = 'PAUSED';
+    move(room, 'p1', 30, HUNT + 20_000);
+    expect(room.players.get('p1')?.distanceMeters).toBe(0);
+  });
+  it('a further speed breach after SPEED_EXCEEDED raises no new alert', () => {
+    const room = huntingRoom({ referees: 1 });
+    [0, 100, 200, 300, 400].forEach((north, i) => move(room, 'p1', north, HUNT + 1000 + i * 2000));
+    expect(emitted(room.drainEffects(), 'anticheat:alert')).toHaveLength(1);
+  });
+  it('a precise fix after an imprecise one adds no distance', () => {
+    const room = startedRoom();
+    move(room, 'p1', 0, T0 + 1000);
+    move(room, 'p1', 30, T0 + 20_000, 80);
+    move(room, 'p1', 60, T0 + 40_000);
+    expect(room.players.get('p1')?.distanceMeters).toBe(0);
+  });
+  it('accepts a fix exactly 500 ms after the last accepted one', () => {
+    const room = startedRoom();
+    move(room, 'p1', 50, T0 + 1000);
+    move(room, 'p1', 60, T0 + 1500);
+    expect(room.players.get('p1')?.location?.updatedAtMs).toBe(T0 + 1500);
   });
 });

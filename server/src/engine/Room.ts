@@ -63,8 +63,8 @@ const hasDuplicates = (ids: string[]) => new Set(ids).size !== ids.length;
 const isPreciseFix = (accuracy: number) => accuracy <= GOOD_ACCURACY_M;
 const isMockFlagged = (player: Player) => player.antiCheatFlag === 'MOCK_LOCATION';
 const isThrottled = (player: Player, now: number) => now - player.lastLocationAtMs < MIN_LOCATION_INTERVAL_MS;
-const hasOverstayedGrace = (player: Player, now: number) =>
-  player.oobDeadlineMs !== null && now >= player.oobDeadlineMs;
+const graceExpiredBeforeGameEnd = (player: Player, now: number, gameEndsAtMs: number) =>
+  player.oobDeadlineMs !== null && player.oobDeadlineMs <= now && player.oobDeadlineMs < gameEndsAtMs;
 
 function shuffled<T>(items: T[], rng: () => number): T[] {
   const result = [...items];
@@ -204,11 +204,11 @@ export class Room {
     };
     player.location = current;
     player.lastLocationAtMs = now;
-    if (this.isActive()) {
+    if (reading.exceeded && this.isActive() && isContestant(player)) this.flagSpeeding(player);
+    if (this.isRunning()) {
       this.addDistance(player, previous, current);
-      if (reading.exceeded) this.flagSpeeding(player);
+      this.applyGeofence(player, current, now);
     }
-    if (this.isRunning()) this.applyGeofence(player, current, now);
   }
 
   captureCodeFor(id: string): CaptureCodePayload | null {
@@ -246,7 +246,8 @@ export class Room {
   private prepareForRound(player: Player, role: PlayerRole): void {
     Object.assign(player, {
       role, initialRole: role, status: 'ALIVE',
-      isOutOfBounds: false, oobDeadlineMs: null, antiCheatFlag: 'NONE',
+      location: null, isOutOfBounds: false, oobDeadlineMs: null,
+      antiCheatFlag: isMockFlagged(player) ? 'MOCK_LOCATION' : 'NONE',
       captureCount: 0, survivalMs: 0, distanceMeters: 0, speed: new SpeedTracker(),
     } satisfies Partial<Player>);
   }
@@ -262,14 +263,13 @@ export class Room {
 
   private advanceGame(now: number): void {
     this.accrueSurvival(now);
+    this.penaliseGraceOverstays(now);
     if (this.endGameIfDecided()) return;
     if (this.phase === 'HIDING' && this.isPhaseOver(now)) this.enterHunting();
     if (this.phase === 'HUNTING' && this.isPhaseOver(now)) {
       this.endGame('TIME_UP');
       return;
     }
-    this.penaliseGraceOverstays(now);
-    if (this.endGameIfDecided()) return;
     this.rotateDueCaptureCodes(now);
     if (this.phase === 'HUNTING') this.runRadar(now);
   }
@@ -345,13 +345,17 @@ export class Room {
 
   private eliminate(player: Player, reason: CaptureReason): void {
     player.status = 'ELIMINATED';
-    this.captureCodes.revoke(player.id);
-    this.announceCapture(player, reason);
+    this.knockOut(player, reason);
   }
 
   private convertToGhost(player: Player, reason: CaptureReason): void {
     player.role = 'GHOST';
+    this.knockOut(player, reason);
+  }
+
+  private knockOut(player: Player, reason: CaptureReason): void {
     this.captureCodes.revoke(player.id);
+    if (player.isOutOfBounds) this.returnInBounds(player);
     this.announceCapture(player, reason);
   }
 
@@ -409,14 +413,10 @@ export class Room {
   }
 
   private returnInBounds(player: Player): void {
-    this.clearOutOfBounds(player);
-    this.sendOobWarning(player);
-    this.dirty = true;
-  }
-
-  private clearOutOfBounds(player: Player): void {
     player.isOutOfBounds = false;
     player.oobDeadlineMs = null;
+    this.sendOobWarning(player);
+    this.dirty = true;
   }
 
   private sendOobWarning(player: Player): void {
@@ -425,13 +425,18 @@ export class Room {
   }
 
   private penaliseGraceOverstays(now: number): void {
+    const gameEndsAtMs = this.gameEndsAtMs();
     for (const human of this.contestants().filter(isLivingHuman)) {
-      if (hasOverstayedGrace(human, now)) this.applyOobPenalty(human);
+      if (graceExpiredBeforeGameEnd(human, now, gameEndsAtMs)) this.applyOobPenalty(human);
     }
   }
 
+  private gameEndsAtMs(): number {
+    const huntingMs = this.config.gameDurationSec * MS_PER_SECOND;
+    return this.phase === 'HIDING' ? this.phaseEndsAtMs! + huntingMs : this.phaseEndsAtMs!;
+  }
+
   private applyOobPenalty(human: Player): void {
-    this.clearOutOfBounds(human);
     if (this.config.oobPenalty === 'ELIMINATE') this.eliminate(human, 'OOB_TIMEOUT');
     else this.convertToGhost(human, 'OOB_TIMEOUT');
     this.dirty = true;

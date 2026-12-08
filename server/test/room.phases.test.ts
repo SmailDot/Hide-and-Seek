@@ -54,7 +54,7 @@ describe('Room start', () => {
   it('resets per-round stats on start', () => {
     const room = makeRoom({ config: { allowManualGhostPick: true, selectedGhostIds: ['p0'] } });
     Object.assign(room.players.get('p1')!, {
-      status: 'ELIMINATED', isOutOfBounds: true, oobDeadlineMs: 5, antiCheatFlag: 'MOCK_LOCATION',
+      status: 'ELIMINATED', isOutOfBounds: true, oobDeadlineMs: 5, antiCheatFlag: 'SPEED_EXCEEDED',
       captureCount: 3, survivalMs: 9, distanceMeters: 7,
     });
     room.start('p0', T0);
