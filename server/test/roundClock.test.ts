@@ -87,6 +87,18 @@ describe('RoundClock', () => {
     clock.pause(HUNT + 1000);
     expect(clock.gameTimeAt(HUNT + 5000)).toBe(HUNT + 1000);
   });
+  it('pause refuses a round that is not running and leaves the phase untouched', () => {
+    const clock = new RoundClock();
+    expect(() => clock.pause(T)).toThrow('only a running round can be paused');
+    expect(clock).toMatchObject({ phase: 'LOBBY', pausedPhase: null, pausedAtMs: null });
+  });
+  it('end during an active radar reveal clears the reveal window', () => {
+    const clock = huntingClock({ radarFirstPulseImmediate: true });
+    clock.advanceRadar(HUNT);
+    expect(clock.radarActiveUntilMs).toBe(HUNT + 12_000);
+    clock.end();
+    expect(clock.radarActiveUntilMs).toBeNull();
+  });
   it('end clears every deadline; returnToLobby goes back to LOBBY', () => {
     const clock = huntingClock();
     clock.pause(HUNT + 1000);

@@ -1,11 +1,11 @@
 import type { LatLng } from '../types/protocol.js';
 import { haversineMeters } from '../engine/geo.js';
+import { MS_PER_SECOND } from '../engine/time.js';
 
 const MAX_ACCURACY_METERS = 30;
 const MIN_FIX_INTERVAL_SECONDS = 1.5;
 const STRIKES_TO_EXCEED = 2;
 const KMH_PER_METERS_PER_SECOND = 3.6;
-const MS_PER_SECOND = 1000;
 
 interface Fix {
   point: LatLng;

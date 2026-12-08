@@ -1,6 +1,5 @@
 import type { GamePhase, RoomConfig } from '../types/protocol.js';
-
-const MS_PER_SECOND = 1000;
+import { MS_PER_SECOND, shiftedBy } from './time.js';
 
 export type RunningPhase = 'HIDING' | 'HUNTING';
 
@@ -26,8 +25,6 @@ export const roundTimingOf = (config: RoomConfig): RoundTiming => ({
   radarRevealMs: config.radarRevealSec * MS_PER_SECOND,
   radarFirstPulseImmediate: config.radarFirstPulseImmediate,
 });
-
-export const shiftedBy =(timeMs: number | null, deltaMs: number) => (timeMs === null ? null : timeMs + deltaMs);
 
 export class RoundClock {
   private currentPhase: GamePhase = 'LOBBY';
@@ -103,7 +100,9 @@ export class RoundClock {
   }
 
   pause(now: number): void {
-    this.phaseBeforePause = this.currentPhase as RunningPhase;
+    const runningPhase = this.currentPhase;
+    if (!isRunningPhase(runningPhase)) throw new Error('only a running round can be paused');
+    this.phaseBeforePause = runningPhase;
     this.pauseStartedAtMs = now;
     this.currentPhase = 'PAUSED';
   }

@@ -9,7 +9,8 @@ import type {
 import { type CaptureCode, parseCaptureCode } from './captureCode.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
 import { haversineMeters, isOutsideFence } from './geo.js';
-import { RoundClock, roundTimingOf, shiftedBy } from './RoundClock.js';
+import { RoundClock, roundTimingOf, type RunningPhase } from './RoundClock.js';
+import { MS_PER_SECOND, shiftedBy } from './time.js';
 
 export const RECONNECT_GRACE_MS = 180_000;
 export const HOST_TRANSFER_MS = 60_000;
@@ -18,7 +19,6 @@ export const LOCATION_FRESH_MS = 30_000;
 export const GOOD_ACCURACY_M = 50;
 
 const MIN_CONTESTANTS = 2;
-const MS_PER_SECOND = 1000;
 const MIN_LOCATION_INTERVAL_MS = 500;
 const MAX_BROADCAST_LENGTH = 200;
 const HOST_PLAYER_ACTIONS: ReadonlySet<RefereeAction> = new Set(['KICK', 'BROADCAST', 'PAUSE', 'RESUME', 'END_GAME']);
@@ -126,7 +126,7 @@ export class Room {
   }
 
   get phase(): GamePhase { return this.clock.phase; }
-  get pausedPhase(): 'HIDING' | 'HUNTING' | null { return this.clock.pausedPhase; }
+  get pausedPhase(): RunningPhase | null { return this.clock.pausedPhase; }
   get pausedAtMs(): number | null { return this.clock.pausedAtMs; }
   get phaseEndsAtMs(): number | null { return this.clock.phaseEndsAtMs; }
   get nextRadarAtMs(): number | null { return this.clock.nextRadarAtMs; }
