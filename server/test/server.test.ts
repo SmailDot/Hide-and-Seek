@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { io as connect, type Socket } from 'socket.io-client';
 import { RoomManager } from '../src/engine/RoomManager.js';
-import { MAX_PAYLOAD_BYTES, startServer } from '../src/index.js';
+import { createServer } from 'node:http';
+import { listen, MAX_PAYLOAD_BYTES, startServer } from '../src/index.js';
 import { TICK_INTERVAL_MS } from '../src/socket.js';
 import type { PlayerPublicState, RoomStatePayload } from '../src/types/protocol.js';
 import { fence } from './helpers.js';
@@ -336,4 +337,37 @@ describe('periodic state', () => {
     const periodic = await waitFor<RoomStatePayload>(a, 'room:state', (st) => st.serverTimeMs > createdAt);
     expect(periodic.selfPlayerId).toBe(ALICE);
   }, SLOW_TEST_MS);
+  it('keeps sending a healthy room its state when flushing another room throws', async () => {
+    const manager = new RoomManager();
+    await restartServer({ manager });
+    const a = client(ALICE, 'Alice');
+    const b = client(BOB, 'Bob');
+    await Promise.all([connected(a), connected(b)]);
+    const { data: broken } = await a.emitWithAck('room:create', {});
+    await b.emitWithAck('room:create', {});
+    manager.rooms.get(broken.roomCode)!.drainEffects = () => { throw new Error('flush exploded'); };
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const brokeAt = Date.now();
+      const healthy = await waitFor<RoomStatePayload>(b, 'room:state', (st) => st.serverTimeMs > brokeAt);
+      expect(healthy.selfPlayerId).toBe(BOB);
+    } finally {
+      logError.mockRestore();
+    }
+  }, SLOW_TEST_MS);
+});
+
+describe('listen', () => {
+  it('logs server errors raised after it started listening', async () => {
+    const http = createServer();
+    await listen(http, 0);
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      http.emit('error', new Error('late failure'));
+      expect(logError).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ message: 'late failure' }));
+    } finally {
+      logError.mockRestore();
+      await new Promise((resolve) => http.close(resolve));
+    }
+  });
 });

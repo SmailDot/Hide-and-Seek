@@ -31,11 +31,19 @@ function serveHttp(request: IncomingMessage, response: ServerResponse): void {
   else response.writeHead(404).end();
 }
 
-function listen(http: HttpServer, port: number): Promise<void> {
+export function listen(http: HttpServer, port: number): Promise<void> {
   return new Promise<void>((resolve, reject) => {
     http.once('error', reject);
-    http.listen(port, resolve);
+    http.listen(port, () => {
+      http.off('error', reject);
+      http.on('error', logServerError);
+      resolve();
+    });
   });
+}
+
+function logServerError(error: Error): void {
+  console.error('hide-and-seek http server error', error);
 }
 
 export async function startServer(port: number, corsOrigins: CorsOrigin[], options: ServerOptions = {}): Promise<RunningServer> {
