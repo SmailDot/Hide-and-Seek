@@ -69,7 +69,7 @@ const trustworthyFix = (player: Player, now: number): PlayerLocation | null => {
   const fix = player.location;
   return fix && now - fix.updatedAtMs <= LOCATION_FRESH_MS && isPreciseFix(fix.accuracy) ? fix : null;
 };
-const graceExpiredBeforeGameEnd =(player: Player, now: number, gameEndsAtMs: number) =>
+const graceExpiredBeforeGameEnd = (player: Player, now: number, gameEndsAtMs: number) =>
   player.oobDeadlineMs !== null && player.oobDeadlineMs <= now && player.oobDeadlineMs < gameEndsAtMs;
 
 function shuffled<T>(items: T[], rng: () => number): T[] {
@@ -185,6 +185,7 @@ export class Room {
     }
 
     for (const player of contestants) this.prepareForRound(player, ghostIds.has(player.id) ? 'GHOST' : 'HUMAN');
+    this.captureFailures.clear();
     this.enterHiding(now);
     for (const human of contestants.filter(isLivingHuman)) this.issueCaptureCode(human.id, now);
     return OK;
@@ -366,7 +367,7 @@ export class Room {
   private captureRefusalFor(ghost: Player, now: number): AckResponse | null {
     if (this.phase === 'HIDING') return fail('CAPTURE_LOCKED_IN_HIDING', 'capture opens when the hunt begins');
     if (this.phase === 'PAUSED') return fail('GAME_PAUSED', 'game is paused');
-    if (this.phase !== 'HUNTING') return fail('UNAUTHORIZED', 'capture is only possible while hunting');
+    if (this.phase !== 'HUNTING' || this.isPhaseOver(now)) return fail('UNAUTHORIZED', 'capture is only possible while hunting');
     if (isMockFlagged(ghost)) return fail('MOCK_LOCATION_DETECTED', 'mock-location players cannot capture');
     if (ghost.isOutOfBounds) return fail('OUT_OF_BOUNDS', 'return to the play area to capture');
     if (this.captureFailures.isLocked(ghost.id, now)) return fail('RATE_LIMITED', 'too many wrong codes, wait 30 s');

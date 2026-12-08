@@ -23,6 +23,11 @@ export class FailureLimiter {
     else this.failureTimes.set(id, recent);
   }
 
+  clear(): void {
+    this.failureTimes.clear();
+    this.lockedUntilMs.clear();
+  }
+
   private lock(id: string, now: number): void {
     this.lockedUntilMs.set(id, now + this.lockMs);
     this.failureTimes.delete(id);

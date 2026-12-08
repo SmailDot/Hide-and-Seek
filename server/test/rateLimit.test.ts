@@ -31,6 +31,19 @@ describe('FailureLimiter (5 failures / 30 s → 30 s lock)', () => {
     limiter.recordFailure('g', 30_000);
     expect(limiter.isLocked('g', 30_000)).toBe(false);
   });
+  it('clear lifts every active lock', () => {
+    const limiter = new FailureLimiter();
+    for (let t = 0; t < 5; t++) limiter.recordFailure('g', t);
+    limiter.clear();
+    expect(limiter.isLocked('g', 10)).toBe(false);
+  });
+  it('clear forgets pending failures', () => {
+    const limiter = new FailureLimiter();
+    for (let t = 0; t < 4; t++) limiter.recordFailure('g', t);
+    limiter.clear();
+    limiter.recordFailure('g', 10);
+    expect(limiter.isLocked('g', 10)).toBe(false);
+  });
   it('after a lock expires the failure count starts fresh', () => {
     const limiter = new FailureLimiter(5, 100_000, 30_000);
     for (let t = 0; t < 5; t++) limiter.recordFailure('g', t * 1000);

@@ -169,6 +169,47 @@ describe('Room capture', () => {
     for (let i = 0; i < 5; i++) expect(room.attemptCapture('p0', pin(room, 'p2'), T)).toMatchObject({ errorCode: 'DISTANCE_TOO_FAR' });
     expect(room.attemptCapture('p0', pin(room, 'p1'), T)).toEqual({ ok: true });
   });
+  it('a capture after the hunt deadline but before the next tick is refused and the game ends TIME_UP for humans', () => {
+    const room = ready();
+    const deadline = room.phaseEndsAtMs!;
+    expect(room.attemptCapture('p0', qr(room, 'p1'), deadline + 900)).toMatchObject({ ok: false, errorCode: 'UNAUTHORIZED' });
+    const afterAttempt = room.drainEffects();
+    expect(emitted(afterAttempt, 'game:ended')).toEqual([]);
+    expect(emitted(afterAttempt, 'player:captured')).toEqual([]);
+    expect(room.players.get('p1')).toMatchObject({ role: 'HUMAN', status: 'ALIVE' });
+    room.tick(deadline + 900);
+    expect(emitted(room.drainEffects(), 'game:ended')[0].payload).toMatchObject({ winner: 'HUMAN', reason: 'TIME_UP' });
+  });
+  it('the slower of two ghosts racing for one human gets INVALID_CAPTURE_CODE and a rate-limit strike', () => {
+    const room = huntingRoom({ players: 4, ghosts: ['p0', 'p1'] });
+    move(room, 'p0', 0, T);
+    move(room, 'p1', 5, T);
+    move(room, 'p2', 10, T);
+    move(room, 'p3', 100, T);
+    const p2Pin = room.captureCodeFor('p2')!.pin4;
+    expect(room.attemptCapture('p0', p2Pin, T)).toEqual({ ok: true });
+    expect(room.attemptCapture('p1', p2Pin, T)).toMatchObject({ errorCode: 'INVALID_CAPTURE_CODE' });
+    for (let i = 0; i < 4; i++) room.attemptCapture('p1', 'XXXX', T);
+    expect(room.attemptCapture('p1', room.captureCodeFor('p3')!.qrPayload, T)).toMatchObject({ errorCode: 'RATE_LIMITED' });
+  });
+  it('capturing an out-of-bounds victim clears their OOB warning before announcing the capture', () => {
+    const room = ready();
+    move(room, 'p0', 199, T + 1000);
+    move(room, 'p1', 220, T + 1000);
+    room.drainEffects();
+    room.attemptCapture('p0', qr(room, 'p1'), T + 1000);
+    const effects = room.drainEffects();
+    expect(effects.map((effect) => effect.type === 'emit' && effect.event)).toEqual(['player:oob_warning', 'player:captured']);
+    expect(effects[0]).toMatchObject({ to: ['p1'], payload: { isOutOfBounds: false, deadlineMs: null } });
+  });
+  it('catching the last human announces the capture before ending the game', () => {
+    const room = huntingRoom({ players: 2 });
+    move(room, 'p0', 0, T);
+    move(room, 'p1', 5, T);
+    room.drainEffects();
+    room.attemptCapture('p0', room.captureCodeFor('p1')!.pin4, T);
+    expect(room.drainEffects().map((effect) => effect.type === 'emit' && effect.event)).toEqual(['player:captured', 'game:ended']);
+  });
   it('a failed capture does not credit the ghost', () => {
     const room = ready();
     room.attemptCapture('p0', pin(room, 'p2'), T);
