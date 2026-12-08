@@ -1,5 +1,5 @@
 import type { GeofenceConfig, LatLng, RoomConfig } from '../types/protocol.js';
-import { hasNegligibleArea, polygonSelfIntersects } from './geo.js';
+import { hasNegligibleArea, narrowestWidthMeters, polygonSelfIntersects } from './geo.js';
 
 export const DEFAULT_CONFIG: RoomConfig = {
   geofence: null, hidingDurationSec: 180, gameDurationSec: 1800, radarIntervalSec: 180, radarRevealSec: 12,
@@ -20,6 +20,7 @@ const PATCHABLE_FIELDS = new Set([...Object.keys(DEFAULT_CONFIG), 'selectedGhost
 const CIRCLE_RADIUS_RANGE_METERS: Range = [100, 2000];
 const FENCE_BUFFER_RANGE_METERS: Range = [0, 50];
 const POLYGON_VERTEX_COUNT_RANGE: Range = [3, 20];
+const MIN_FENCE_WIDTH_METERS = 20;
 
 export type ConfigResult =
   | { ok: true; config: RoomConfig }
@@ -76,6 +77,9 @@ function parsePolygon({ vertices, bufferMeters }: GeofenceConfig): GeofenceParse
   if (!hasValidVertices) return invalidGeofence(`polygon needs ${minVertices}-${maxVertices} valid vertices`);
   if (hasNegligibleArea(vertices)) return invalidGeofence('polygon must enclose an area');
   if (polygonSelfIntersects(vertices)) return invalidGeofence('polygon must not self-intersect');
+  if (narrowestWidthMeters(vertices) < MIN_FENCE_WIDTH_METERS) {
+    return invalidGeofence(`polygon must be at least ${MIN_FENCE_WIDTH_METERS} m wide at its narrowest`);
+  }
   return { ok: true, geofence: { type: 'POLYGON', vertices: vertices.map(pickLatLng), bufferMeters } };
 }
 

@@ -91,6 +91,19 @@ export function hasNegligibleArea(vertices: LatLng[]): boolean {
   return Math.abs(doubledArea) / 2 < MIN_FENCE_AREA_SQ_METERS;
 }
 
+export function narrowestWidthMeters(vertices: LatLng[]): number {
+  const count = vertices.length;
+  let narrowest = Infinity;
+  vertices.forEach((vertex, v) => {
+    for (let e = 0; e < count; e++) {
+      const edgeTouchesVertex = e === v || (e + 1) % count === v;
+      if (edgeTouchesVertex) continue;
+      narrowest = Math.min(narrowest, distanceToSegmentMeters(vertex, vertices[e], vertices[(e + 1) % count]));
+    }
+  });
+  return narrowest;
+}
+
 export function polygonSelfIntersects(vertices: LatLng[]): boolean {
   const count = vertices.length;
   for (let i = 0; i < count; i++) {

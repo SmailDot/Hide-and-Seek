@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { haversineMeters, isOutsideFence, hasNegligibleArea, polygonSelfIntersects } from '../src/engine/geo.js';
+import { haversineMeters, isOutsideFence, hasNegligibleArea, narrowestWidthMeters, polygonSelfIntersects } from '../src/engine/geo.js';
+import { rectangleNearTaipei, nearTaipei } from './helpers.js';
 import type { GeofenceConfig } from '../src/types/protocol.js';
 
 const M = 1 / 111_195;
@@ -84,5 +85,24 @@ describe('degenerate polygons at real-world coordinates', () => {
   it('a 100 m x 100 m square is not negligible', () => {
     const side = 100 / 111_195;
     expect(hasNegligibleArea([a, { lat: a.lat, lng: a.lng + side }, { lat: a.lat + side, lng: a.lng + side }, { lat: a.lat + side, lng: a.lng }])).toBe(false);
+  });
+});
+
+describe('narrowestWidthMeters (vertex to non-adjacent edge, near Taipei)', () => {
+  it.each([
+    ['1 km x 1.1 m strip', 1.1, rectangleNearTaipei(1000, 1.1)],
+    ['200 m x 19.9 m rectangle', 19.9, rectangleNearTaipei(200, 19.9)],
+    ['200 m x 20.1 m rectangle', 20.1, rectangleNearTaipei(200, 20.1)],
+    ['500 m square', 500, rectangleNearTaipei(500, 500)],
+    ['hourglass with a neck', 10, [
+      nearTaipei(0, 0), nearTaipei(200, 0), nearTaipei(105, 100), nearTaipei(200, 200), nearTaipei(0, 200), nearTaipei(95, 100),
+    ]],
+    ['square with a spike near the far edge', 10, [
+      nearTaipei(0, 0), nearTaipei(200, 0), nearTaipei(200, 200), nearTaipei(100, 10), nearTaipei(0, 200),
+    ]],
+    ['sliver triangle', 5, [nearTaipei(0, 0), nearTaipei(1000, 0), nearTaipei(500, 5)]],
+    ['fat 300-400-500 m triangle (shortest altitude)', 240, [nearTaipei(0, 0), nearTaipei(300, 0), nearTaipei(0, 400)]],
+  ])('%s is %s m wide at its narrowest', (_name, expectedMeters, vertices) => {
+    expect(narrowestWidthMeters(vertices)).toBeCloseTo(expectedMeters, 1);
   });
 });

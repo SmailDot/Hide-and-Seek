@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG, mergeConfig } from '../src/engine/config.js';
+import { rectangleNearTaipei } from './helpers.js';
+import { narrowestWidthMeters } from '../src/engine/geo.js';
 
 const circle = { type: 'CIRCLE', center: { lat: 25, lng: 121 }, radiusMeters: 300, bufferMeters: 15 };
 const err = (patch: unknown) => {
@@ -101,6 +103,24 @@ describe('mergeConfig', () => {
     const vertices = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }];
     const line = { type: 'POLYGON', bufferMeters: 15, vertices };
     expect(err({ geofence: line })).toBe('INVALID_GEOFENCE');
+  });
+  it('rejects a polygon narrower than 20 m with INVALID_GEOFENCE and says why', () => {
+    const narrow = { type: 'POLYGON', bufferMeters: 15, vertices: rectangleNearTaipei(200, 19.9) };
+    expect(mergeConfig(DEFAULT_CONFIG, { geofence: narrow })).toEqual({
+      ok: false, errorCode: 'INVALID_GEOFENCE', message: 'polygon must be at least 20 m wide at its narrowest',
+    });
+  });
+  it('accepts a polygon exactly 20 m wide', () => {
+    const twentyMetersOfLatitude = ((20 / 6_371_000) * 180) / Math.PI;
+    const vertices = [
+      { lat: 0, lng: 0 }, { lat: 0, lng: 0.01 }, { lat: twentyMetersOfLatitude, lng: 0.01 }, { lat: twentyMetersOfLatitude, lng: 0 },
+    ];
+    expect(narrowestWidthMeters(vertices)).toBe(20);
+    expect(err({ geofence: { type: 'POLYGON', bufferMeters: 15, vertices } })).toBe('ok');
+  });
+  it('accepts a polygon just over 20 m wide', () => {
+    const wide = { type: 'POLYGON', bufferMeters: 15, vertices: rectangleNearTaipei(200, 20.1) };
+    expect(err({ geofence: wide })).toBe('ok');
   });
 
   describe('geofence sanitising', () => {

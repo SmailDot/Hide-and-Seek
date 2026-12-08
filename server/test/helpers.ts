@@ -7,6 +7,14 @@ export const HUNT = T0 + 180_000;
 export const fence: GeofenceConfig = { type: 'CIRCLE', center: { lat: 25, lng: 121 }, radiusMeters: 200, bufferMeters: 15 };
 const DEGREES_PER_METER = 1 / 111_195;
 export const at = (northMeters: number) => ({ lat: 25 + northMeters * DEGREES_PER_METER, lng: 121 });
+const TAIPEI = { lat: 25.03, lng: 121.56 };
+export const nearTaipei = (eastMeters: number, northMeters: number) => ({
+  lat: TAIPEI.lat + northMeters * DEGREES_PER_METER,
+  lng: TAIPEI.lng + (eastMeters * DEGREES_PER_METER) / Math.cos((TAIPEI.lat * Math.PI) / 180),
+});
+export const rectangleNearTaipei = (eastMeters: number, northMeters: number) => [
+  nearTaipei(0, 0), nearTaipei(eastMeters, 0), nearTaipei(eastMeters, northMeters), nearTaipei(0, northMeters),
+];
 
 export function mulberry32(seed: number) {
   return () => {
