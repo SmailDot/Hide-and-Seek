@@ -1,0 +1,64 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { pathToFileURL } from 'node:url';
+import { Server } from 'socket.io';
+import { RoomManager } from './engine/RoomManager.js';
+import { attachSocketHandlers } from './socket.js';
+
+type CorsOrigin = string | RegExp;
+
+export interface RunningServer {
+  port: number;
+  close(): Promise<void>;
+}
+
+const HEALTH_PATH = '/health';
+const PING_INTERVAL_MS = 25_000;
+const PING_TIMEOUT_MS = 20_000;
+const DEFAULT_PORT = 3000;
+const PRODUCTION_ORIGIN = 'https://play.aidot.me';
+const LOCALHOST_ORIGIN = /^http:\/\/localhost(:\d+)?$/;
+
+function serveHttp(request: IncomingMessage, response: ServerResponse): void {
+  const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+  if (path === HEALTH_PATH) response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+  else response.writeHead(404).end();
+}
+
+export async function startServer(
+  port: number,
+  corsOrigins: CorsOrigin[],
+  manager: RoomManager = new RoomManager(),
+): Promise<RunningServer> {
+  const http = createServer(serveHttp);
+  const io = new Server(http, { pingInterval: PING_INTERVAL_MS, pingTimeout: PING_TIMEOUT_MS, cors: { origin: corsOrigins } });
+  const stopTicking = attachSocketHandlers(io, manager);
+  await new Promise<void>((resolve, reject) => {
+    http.once('error', reject);
+    http.listen(port, resolve);
+  });
+  return {
+    port: (http.address() as AddressInfo).port,
+    close: () => new Promise<void>((resolve, reject) => {
+      stopTicking();
+      io.close((error) => (error ? reject(error) : resolve()));
+    }),
+  };
+}
+
+export function corsOriginsFrom(configured: string | undefined): CorsOrigin[] {
+  const listed = (configured ?? PRODUCTION_ORIGIN).split(',').map((origin) => origin.trim()).filter(Boolean);
+  return [...listed, LOCALHOST_ORIGIN];
+}
+
+const isRunDirectly = () => process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (isRunDirectly()) {
+  const port = Number(process.env.PORT ?? DEFAULT_PORT);
+  startServer(port, corsOriginsFrom(process.env.CORS_ORIGINS))
+    .then((server) => console.log(`hide-and-seek server listening on :${server.port}`))
+    .catch((error) => {
+      console.error('hide-and-seek server failed to start', error);
+      process.exitCode = 1;
+    });
+}
