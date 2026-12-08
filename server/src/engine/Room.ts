@@ -1,10 +1,12 @@
 import { SpeedTracker } from '../security/antiCheat.js';
 import { CaptureCodes } from '../security/captureCodes.js';
+import { FailureLimiter } from '../security/rateLimit.js';
 import type {
   AckResponse, AntiCheatAlertPayload, AntiCheatFlag, CaptureCodePayload, CaptureReason, ErrorCode, GameEndReason, GameEndedPayload,
   GamePhase, LocationUpdatePayload, OobWarningPayload, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation,
   PlayerRole, PlayerStatus, RoomConfig, ServerEventName,
 } from '../types/protocol.js';
+import { type CaptureCode, parseCaptureCode } from './captureCode.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
 import { haversineMeters, isOutsideFence } from './geo.js';
 
@@ -63,7 +65,11 @@ const hasDuplicates = (ids: string[]) => new Set(ids).size !== ids.length;
 const isPreciseFix = (accuracy: number) => accuracy <= GOOD_ACCURACY_M;
 const isMockFlagged = (player: Player) => player.antiCheatFlag === 'MOCK_LOCATION';
 const isThrottled = (player: Player, now: number) => now - player.lastLocationAtMs < MIN_LOCATION_INTERVAL_MS;
-const graceExpiredBeforeGameEnd = (player: Player, now: number, gameEndsAtMs: number) =>
+const trustworthyFix = (player: Player, now: number): PlayerLocation | null => {
+  const fix = player.location;
+  return fix && now - fix.updatedAtMs <= LOCATION_FRESH_MS && isPreciseFix(fix.accuracy) ? fix : null;
+};
+const graceExpiredBeforeGameEnd =(player: Player, now: number, gameEndsAtMs: number) =>
   player.oobDeadlineMs !== null && player.oobDeadlineMs <= now && player.oobDeadlineMs < gameEndsAtMs;
 
 function shuffled<T>(items: T[], rng: () => number): T[] {
@@ -99,6 +105,7 @@ export class Room {
   private nextJoinOrder = 0;
   private lastTickMs = 0;
   private readonly captureCodes: CaptureCodes;
+  private readonly captureFailures = new FailureLimiter();
 
   constructor(readonly code: string, public config: RoomConfig, private readonly rng: () => number = Math.random) {
     this.captureCodes = new CaptureCodes(rng);
@@ -215,6 +222,26 @@ export class Room {
     const entry = this.captureCodes.get(id);
     if (!entry) return null;
     return { qrPayload: `CTAG:${this.code}:${id}:${entry.pin}`, pin4: entry.pin, expiresAtMs: entry.expiresAtMs };
+  }
+
+  attemptCapture(id: string, rawCode: string, now: number): AckResponse {
+    const ghost = this.players.get(id);
+    if (!ghost || !isLivingGhost(ghost)) return fail('UNAUTHORIZED', 'only a living ghost can capture');
+    const refusal = this.captureRefusalFor(ghost, now);
+    if (refusal) return refusal;
+
+    const target = this.resolveCaptureTarget(rawCode, now);
+    if (!target) {
+      this.captureFailures.recordFailure(id, now);
+      return fail('INVALID_CAPTURE_CODE', 'code does not match a living human');
+    }
+    const distanceMeters = this.verifiedDistanceMeters(ghost, target.victim, now);
+    if (distanceMeters === null && target.kind === 'PIN') return fail('QR_REQUIRED', 'distance unverifiable, scan the QR code');
+    if (distanceMeters !== null && distanceMeters > CAPTURE_MAX_DISTANCE_M) {
+      return fail('DISTANCE_TOO_FAR', `target is more than ${CAPTURE_MAX_DISTANCE_M} m away`);
+    }
+    this.tag(target.victim, ghost, now);
+    return OK;
   }
 
   private isRunning(): boolean {
@@ -336,6 +363,40 @@ export class Room {
     if (payload) this.emit([id], 'player:capture_code', payload);
   }
 
+  private captureRefusalFor(ghost: Player, now: number): AckResponse | null {
+    if (this.phase === 'HIDING') return fail('CAPTURE_LOCKED_IN_HIDING', 'capture opens when the hunt begins');
+    if (this.phase === 'PAUSED') return fail('GAME_PAUSED', 'game is paused');
+    if (this.phase !== 'HUNTING') return fail('UNAUTHORIZED', 'capture is only possible while hunting');
+    if (isMockFlagged(ghost)) return fail('MOCK_LOCATION_DETECTED', 'mock-location players cannot capture');
+    if (ghost.isOutOfBounds) return fail('OUT_OF_BOUNDS', 'return to the play area to capture');
+    if (this.captureFailures.isLocked(ghost.id, now)) return fail('RATE_LIMITED', 'too many wrong codes, wait 30 s');
+    return null;
+  }
+
+  private resolveCaptureTarget(rawCode: string, now: number): { victim: Player; kind: CaptureCode['kind'] } | null {
+    const code = parseCaptureCode(rawCode, this.code);
+    if (!code) return null;
+    const ownerId = this.captureCodes.findByPin(code.pin, now);
+    if (!ownerId || (code.kind === 'QR' && code.victimId !== ownerId)) return null;
+    const victim = this.players.get(ownerId);
+    return victim && isLivingHuman(victim) ? { victim, kind: code.kind } : null;
+  }
+
+  private verifiedDistanceMeters(ghost: Player, victim: Player, now: number): number | null {
+    const ghostFix = trustworthyFix(ghost, now);
+    const victimFix = trustworthyFix(victim, now);
+    return ghostFix && victimFix ? haversineMeters(ghostFix, victimFix) : null;
+  }
+
+  private tag(victim: Player, captor: Player, now: number): void {
+    this.accrueSurvival(now);
+    captor.captureCount++;
+    if (this.config.captureMode === 'INFECTION') this.convertToGhost(victim, 'TAGGED', captor);
+    else this.markCaptured(victim, captor);
+    this.endGameIfDecided();
+    this.dirty = true;
+  }
+
   private retireFromGame(player: Player, now: number): void {
     if (this.isRunning()) this.accrueSurvival(now);
     if (player.status === 'ALIVE') this.eliminate(player, 'LEFT');
@@ -348,20 +409,26 @@ export class Room {
     this.knockOut(player, reason);
   }
 
-  private convertToGhost(player: Player, reason: CaptureReason): void {
-    player.role = 'GHOST';
-    this.knockOut(player, reason);
+  private markCaptured(player: Player, captor: Player): void {
+    player.status = 'CAPTURED';
+    this.knockOut(player, 'TAGGED', captor);
   }
 
-  private knockOut(player: Player, reason: CaptureReason): void {
+  private convertToGhost(player: Player, reason: CaptureReason, captor: Player | null = null): void {
+    player.role = 'GHOST';
+    this.knockOut(player, reason, captor);
+  }
+
+  private knockOut(player: Player, reason: CaptureReason, captor: Player | null = null): void {
     this.captureCodes.revoke(player.id);
     if (player.isOutOfBounds) this.liftOutOfBounds(player);
-    this.announceCapture(player, reason);
+    this.announceCapture(player, reason, captor);
   }
 
-  private announceCapture(player: Player, reason: CaptureReason): void {
+  private announceCapture(player: Player, reason: CaptureReason, captor: Player | null): void {
     const captured: PlayerCapturedPayload = {
-      victimId: player.id, victimName: player.nickname, captorId: null, captorName: null, reason,
+      victimId: player.id, victimName: player.nickname,
+      captorId: captor?.id ?? null, captorName: captor?.nickname ?? null, reason,
     };
     this.emit('ALL', 'player:captured', captured);
   }
