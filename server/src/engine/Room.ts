@@ -60,11 +60,11 @@ export interface Player {
 const OK: AckResponse = Object.freeze({ ok: true });
 const fail = (errorCode: ErrorCode, message: string): AckResponse => ({ ok: false, errorCode, message });
 
-const isReferee = (player: Player) => player.role === 'REFEREE';
+export const isReferee = (player: Player) => player.role === 'REFEREE';
 const mayUseRefereeAction = (actor: Player, action: RefereeAction) =>
   isReferee(actor) || (actor.isHost && HOST_PLAYER_ACTIONS.has(action));
 const isContestant = (player: Player) => !isReferee(player);
-const isLivingHuman = (player: Player) => player.role === 'HUMAN' && player.status === 'ALIVE';
+export const isLivingHuman = (player: Player) => player.role === 'HUMAN' && player.status === 'ALIVE';
 const isLivingGhost = (player: Player) => player.role === 'GHOST' && player.status === 'ALIVE';
 const disconnectedFor = (player: Player, now: number) =>
   player.disconnectedAtMs === null ? 0 : now - player.disconnectedAtMs;
