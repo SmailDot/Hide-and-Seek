@@ -262,6 +262,7 @@ export type ErrorCode =
   | 'QR_REQUIRED'
   | 'OUT_OF_BOUNDS'
   | 'GAME_PAUSED'
+  | 'INVALID_ACTION'          // 動作在目前階段不可用、目標無效或訊息為空
   | 'MOCK_LOCATION_DETECTED'
   | 'RATE_LIMITED';
 ```
