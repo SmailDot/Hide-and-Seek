@@ -54,6 +54,50 @@ describe('Referee & host permissions', () => {
       senderName: 'R0', message: 'x'.repeat(200), sentAtMs: HUNT + 4321,
     });
   });
+  it('BROADCAST truncates by code points, never splitting an emoji', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'BROADCAST', { message: `${'x'.repeat(199)}😀😀` });
+    expect(emitted(room.drainEffects(), 'referee:broadcast')[0].payload).toMatchObject({ message: `${'x'.repeat(199)}😀` });
+  });
+  it('a host who is a player cannot KICK a referee', () => {
+    const room = huntingRoom({ referees: 1 });
+    expect(act(room, 'p0', 'KICK', { targetPlayerId: 'r0' })).toMatchObject({ errorCode: 'UNAUTHORIZED' });
+    expect(room.players.has('r0')).toBe(true);
+  });
+  it('a referee may KICK another referee', () => {
+    const room = huntingRoom({ referees: 2 });
+    expect(act(room, 'r0', 'KICK', { targetPlayerId: 'r1' })).toEqual({ ok: true });
+  });
+  it('KICK settles survival before the win check ends the game', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'KICK', { targetPlayerId: 'p0' }, HUNT + 1900);
+    expect(room.players.get('p1')?.survivalMs).toBe(181_900);
+  });
+  it('FORCE_GHOST settles the victim’s survival up to the action', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'FORCE_GHOST', { targetPlayerId: 'p1' }, HUNT + 1900);
+    expect(room.players.get('p1')?.survivalMs).toBe(181_900);
+  });
+  it('FORCE_HUMAN does not credit survival for the time spent as a ghost', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'FORCE_GHOST', { targetPlayerId: 'p1' }, HUNT + 1000);
+    act(room, 'r0', 'FORCE_HUMAN', { targetPlayerId: 'p1' }, HUNT + 50_000);
+    room.tick(HUNT + 51_000);
+    expect(room.players.get('p1')?.survivalMs).toBe(182_000);
+  });
+  it('END_GAME settles survival up to the action', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'END_GAME', {}, HUNT + 1900);
+    expect(room.players.get('p1')?.survivalMs).toBe(181_900);
+  });
+  it('FORCE_HUMAN of an out-of-bounds ghost lifts the out-of-bounds state', () => {
+    const room = huntingRoom({ referees: 1, players: 4, ghosts: ['p0', 'p1'] });
+    move(room, 'p0', 220, HUNT + 500);
+    room.drainEffects();
+    act(room, 'r0', 'FORCE_HUMAN', { targetPlayerId: 'p0' });
+    expect(room.players.get('p0')).toMatchObject({ isOutOfBounds: false, oobDeadlineMs: null });
+    expect(emitted(room.drainEffects(), 'player:oob_warning')[0]).toMatchObject({ to: ['p0'], payload: { isOutOfBounds: false } });
+  });
   it('an unknown action is INVALID_ACTION', () => {
     expect(act(huntingRoom({ referees: 1 }), 'r0', 'DANCE')).toMatchObject({ errorCode: 'INVALID_ACTION' });
   });
@@ -216,6 +260,34 @@ describe('Pause / resume', () => {
     expect(room).toMatchObject({ phase: 'ENDED', pausedPhase: null });
     expect(emitted(room.drainEffects(), 'game:ended')[0].payload).toMatchObject({ reason: 'REFEREE_ENDED' });
   });
+  it('a disconnect during the pause has used no grace at resume: eliminated 180 s after resume', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'PAUSE', {}, HUNT + 1000);
+    room.setConnected('p1', false, HUNT + 101_000);
+    act(room, 'r0', 'RESUME', {}, HUNT + 201_000);
+    room.tick(HUNT + 201_000 + RECONNECT_GRACE_MS - 1);
+    expect(room.players.get('p1')?.status).toBe('ALIVE');
+    room.tick(HUNT + 201_000 + RECONNECT_GRACE_MS);
+    expect(room.players.get('p1')?.status).toBe('ELIMINATED');
+  });
+  it('a host disconnecting during the pause is replaced 60 s after resume', () => {
+    const room = huntingRoom({ referees: 1 });
+    act(room, 'r0', 'PAUSE', {}, HUNT + 1000);
+    room.setConnected('p0', false, HUNT + 2000);
+    act(room, 'r0', 'RESUME', {}, HUNT + 31_000);
+    room.tick(HUNT + 31_000 + 59_999);
+    expect(room.players.get('p0')?.isHost).toBe(true);
+    room.tick(HUNT + 31_000 + 60_000);
+    expect(room.players.get('r0')?.isHost).toBe(true);
+  });
+  it('a code issued by FORCE_HUMAN after a resume runs from the action time', () => {
+    const room = huntingRoom({ referees: 1, players: 3 });
+    act(room, 'r0', 'PAUSE', {}, HUNT + 1000);
+    act(room, 'r0', 'RESUME', {}, HUNT + 2000);
+    act(room, 'r0', 'FORCE_GHOST', { targetPlayerId: 'p1' }, HUNT + 3000);
+    act(room, 'r0', 'FORCE_HUMAN', { targetPlayerId: 'p1' }, HUNT + 9000);
+    expect(room.captureCodeFor('p1')?.expiresAtMs).toBe(HUNT + 9000 + PIN_TTL_MS);
+  });
   it('END_GAME in the lobby is INVALID_ACTION', () => {
     const room = startedRoom({ referees: 1 });
     act(room, 'r0', 'END_GAME', {}, T0 + 1);
@@ -255,6 +327,17 @@ describe('Disconnects, leaving, win conditions', () => {
     room.tick(HUNT + RECONNECT_GRACE_MS);
     expect(room.players.get('p0')?.status).toBe('ELIMINATED');
     expect(emitted(room.drainEffects(), 'game:ended')[0].payload).toMatchObject({ reason: 'NO_GHOSTS_LEFT' });
+  });
+  it('a CAPTURED player who disconnects is not eliminated or announced again', () => {
+    const room = huntingRoom({ config: { captureMode: 'ELIMINATION' } });
+    move(room, 'p0', 0, HUNT + 500);
+    move(room, 'p1', 5, HUNT + 500);
+    room.attemptCapture('p0', room.captureCodeFor('p1')!.pin4, HUNT + 500);
+    room.setConnected('p1', false, HUNT + 1000);
+    room.drainEffects();
+    room.tick(HUNT + 1000 + RECONNECT_GRACE_MS);
+    expect(room.players.get('p1')?.status).toBe('CAPTURED');
+    expect(emitted(room.drainEffects(), 'player:captured')).toEqual([]);
   });
   it('a disconnected referee is never eliminated', () => {
     const room = huntingRoom({ referees: 1 });
@@ -307,14 +390,23 @@ describe('Restart', () => {
     expect(room.players.get('p0')).toMatchObject({ initialRole: 'HUMAN', survivalMs: 0, captureCount: 0 });
     expect(room.players.get('p1')?.survivalMs).toBe(0);
   });
-  it('a mid-game leaver is swept from the lobby after restart and not counted by start', () => {
+  it('restart removes a mid-game leaver, so start neither counts nor assigns them', () => {
     const room = huntingRoom({ players: 2, referees: 1 });
     room.leave('p1', HUNT + 1000);
     expect(room.phase).toBe('ENDED');
     room.restart('p0', HUNT + 2000);
-    expect(room.players.get('p1')?.isConnected).toBe(false);
-    room.tick(HUNT + 1000 + RECONNECT_GRACE_MS);
     expect(room.players.has('p1')).toBe(false);
-    expect(room.start('p0', HUNT + 1000 + RECONNECT_GRACE_MS)).toMatchObject({ errorCode: 'NOT_ENOUGH_PLAYERS' });
+    expect(room.start('p0', HUNT + 3000)).toMatchObject({ errorCode: 'NOT_ENOUGH_PLAYERS' });
+  });
+  it('restart removes disconnected players but keeps disconnected referees', () => {
+    const room = huntingRoom({ players: 4, referees: 1 });
+    room.setConnected('p3', false, HUNT + 500);
+    room.setConnected('r0', false, HUNT + 500);
+    room.refereeAction('p0', { action: 'END_GAME' }, HUNT + 1000);
+    room.restart('p0', HUNT + 2000);
+    expect([...room.players.keys()]).toEqual(['p0', 'p1', 'p2', 'r0']);
+    room.updateConfig('p0', { initialGhostCount: 1, selectedGhostIds: ['p1'] });
+    room.start('p0', HUNT + 3000);
+    expect([...room.players.values()].filter((p) => p.role !== 'REFEREE').map((p) => p.id)).toEqual(['p0', 'p1', 'p2']);
   });
 });

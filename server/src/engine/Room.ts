@@ -81,6 +81,8 @@ const expiredBeforeGameEnd = (deadlineMs: number | null, now: number, gameEndsAt
 const reconnectDeadline = (player: Player) =>
   player.disconnectedAtMs === null ? null : player.disconnectedAtMs + RECONNECT_GRACE_MS;
 const shiftedBy = (timeMs: number | null, deltaMs: number) => (timeMs === null ? null : timeMs + deltaMs);
+const disconnectClockAfterPause = (player: Player, pausedMs: number, resumedAtMs: number) =>
+  player.disconnectedAtMs === null ? null : Math.min(player.disconnectedAtMs + pausedMs, resumedAtMs);
 
 function shuffled<T>(items: T[], rng: () => number): T[] {
   const result = [...items];
@@ -117,7 +119,7 @@ export class Room {
   private readonly captureCodes: CaptureCodes;
   private readonly captureFailures = new FailureLimiter();
   private readonly refereeActionHandlers = new Map<RefereeAction, RefereeActionHandler>([
-    ['KICK', (actor, request) => this.kick(actor, request.targetPlayerId)],
+    ['KICK', (actor, request, now) => this.kick(actor, request.targetPlayerId, now)],
     ['FORCE_GHOST', (_actor, request, now) => this.forceGhost(request.targetPlayerId, now)],
     ['FORCE_HUMAN', (_actor, request, now) => this.forceHuman(request.targetPlayerId, now)],
     ['BROADCAST', (actor, request, now) => this.broadcast(actor, request.message, now)],
@@ -275,6 +277,7 @@ export class Room {
   restart(id: string, _now: number): AckResponse {
     if (!this.isHost(id)) return fail('UNAUTHORIZED', 'only the host can restart');
     if (this.phase !== 'ENDED') return fail('INVALID_ACTION', 'restart is only possible after the game ends');
+    for (const absentee of this.contestants().filter((player) => !player.isConnected)) this.players.delete(absentee.id);
     for (const player of this.contestants()) this.prepareForRound(player, 'HUMAN');
     this.phase = 'LOBBY';
     this.dirty = true;
@@ -285,9 +288,11 @@ export class Room {
     return id === undefined ? undefined : this.players.get(id);
   }
 
-  private kick(actor: Player, targetId: string | undefined): AckResponse {
+  private kick(actor: Player, targetId: string | undefined, now: number): AckResponse {
     const target = this.member(targetId);
     if (!target || target === actor) return fail('INVALID_ACTION', 'kick needs another member of the room');
+    if (isReferee(target) && !isReferee(actor)) return fail('UNAUTHORIZED', 'only a referee can kick a referee');
+    this.settleSurvival(now);
     this.players.delete(target.id);
     this.captureCodes.revoke(target.id);
     this.effects.push({ type: 'kick', playerId: target.id });
@@ -325,7 +330,7 @@ export class Room {
   }
 
   private broadcast(actor: Player, message: unknown, now: number): AckResponse {
-    const text = typeof message === 'string' ? message.trim().slice(0, MAX_BROADCAST_LENGTH) : '';
+    const text = typeof message === 'string' ? Array.from(message.trim()).slice(0, MAX_BROADCAST_LENGTH).join('') : '';
     if (!text) return fail('INVALID_ACTION', 'broadcast message is empty');
     const broadcast: RefereeBroadcastPayload = { senderName: actor.nickname, message: text, sentAtMs: now };
     this.emit('ALL', 'referee:broadcast', broadcast);
@@ -340,28 +345,30 @@ export class Room {
     this.pausedAtMs = now;
     this.phase = 'PAUSED';
     this.announcePause(actor, true, now);
+    this.dirty = true;
     return OK;
   }
 
   private resume(actor: Player, now: number): AckResponse {
     if (this.phase !== 'PAUSED') return fail('INVALID_ACTION', 'the game is not paused');
-    this.shiftClocks(now - this.pausedAtMs!);
+    this.shiftClocks(now - this.pausedAtMs!, now);
     this.phase = this.pausedPhase!;
     this.pausedPhase = null;
     this.pausedAtMs = null;
     for (const human of this.contestants().filter(isLivingHuman)) this.sendCaptureCode(human.id);
     this.announcePause(actor, false, now);
+    this.dirty = true;
     return OK;
   }
 
-  private shiftClocks(deltaMs: number): void {
+  private shiftClocks(deltaMs: number, now: number): void {
     this.phaseEndsAtMs = shiftedBy(this.phaseEndsAtMs, deltaMs);
     this.nextRadarAtMs = shiftedBy(this.nextRadarAtMs, deltaMs);
     this.radarActiveUntilMs = shiftedBy(this.radarActiveUntilMs, deltaMs);
     this.lastTickMs += deltaMs;
     for (const player of this.players.values()) {
       player.oobDeadlineMs = shiftedBy(player.oobDeadlineMs, deltaMs);
-      player.disconnectedAtMs = shiftedBy(player.disconnectedAtMs, deltaMs);
+      player.disconnectedAtMs = disconnectClockAfterPause(player, deltaMs, now);
     }
     this.captureCodes.shift(deltaMs);
   }
@@ -369,7 +376,6 @@ export class Room {
   private announcePause(actor: Player, paused: boolean, now: number): void {
     const announcement: GamePausedPayload = { paused, byName: actor.nickname, atMs: now };
     this.emit('ALL', 'game:paused', announcement);
-    this.dirty = true;
   }
 
   private endGameByReferee(now: number): AckResponse {
