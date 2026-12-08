@@ -154,7 +154,7 @@ describe('Room leaving and reconnecting mid-game', () => {
       type: 'emit', to: 'ALL', event: 'player:captured',
       payload: { victimId: 'p1', victimName: 'P1', captorId: null, captorName: null, reason: 'LEFT' },
     }]);
-    expect(room.players.get('p1')).toMatchObject({ status: 'ELIMINATED', isConnected: false, disconnectedAtMs: null });
+    expect(room.players.get('p1')).toMatchObject({ status: 'ELIMINATED', isConnected: false });
     expect(room.phase).toBe('HUNTING');
   });
   it('a referee leaving mid-game gives up the seat', () => {
@@ -197,5 +197,52 @@ describe('Room leaving and reconnecting mid-game', () => {
     room.tick(HUNT + 1_800_000);
     room.leave('p1', HUNT + 1_800_001);
     expect(room.players.has('p1')).toBe(false);
+  });
+  it('a mid-game leaver is stamped disconnected at the leave moment', () => {
+    const room = huntingRoom();
+    room.leave('p1', HUNT + 7);
+    expect(room.players.get('p1')?.disconnectedAtMs).toBe(HUNT + 7);
+  });
+  it('a leaver loses their capture code and gets no rotated PIN', () => {
+    const room = startedRoom();
+    room.leave('p1', T0 + 1);
+    room.drainEffects();
+    room.tick(T0 + 120_000);
+    expect(room.captureCodeFor('p1')).toBeNull();
+    expect(emitted(room.drainEffects(), 'player:capture_code').map((e) => e.to)).toEqual([['p2']]);
+  });
+  it('a leaver is credited survival up to the exact leave moment', () => {
+    const room = huntingRoom();
+    room.leave('p1', HUNT + 500);
+    expect(room.players.get('p1')?.survivalMs).toBe(180_500);
+  });
+  it('an eliminated human stops accruing survival', () => {
+    const room = huntingRoom();
+    room.leave('p1', HUNT);
+    room.tick(HUNT + 10_000);
+    expect(room.players.get('p1')?.survivalMs).toBe(180_000);
+  });
+});
+
+describe('Room end-of-game ordering and timer drift', () => {
+  it('the tick that ends the game emits only game:ended', () => {
+    const room = huntingRoom();
+    room.tick(HUNT + 1_620_000);
+    room.drainEffects();
+    room.tick(HUNT + 1_800_000);
+    expect(room.drainEffects().map((e) => (e.type === 'emit' ? e.event : e.type))).toEqual(['game:ended']);
+  });
+  it('a late HIDING tick still starts HUNTING on the hiding deadline', () => {
+    const room = startedRoom();
+    room.tick(HUNT + 900);
+    expect(room.phaseEndsAtMs).toBe(HUNT + 1_800_000);
+    expect(room.nextRadarAtMs).toBe(HUNT + 180_000);
+  });
+  it('a late radar tick keeps the pulse cadence', () => {
+    const room = huntingRoom();
+    room.tick(HUNT + 180_500);
+    expect(room.radarActiveUntilMs).toBe(HUNT + 192_000);
+    expect(room.nextRadarAtMs).toBe(HUNT + 360_000);
+    expect(emitted(room.drainEffects(), 'radar:pulse')[0].payload).toEqual({ activeUntilMs: HUNT + 192_000 });
   });
 });

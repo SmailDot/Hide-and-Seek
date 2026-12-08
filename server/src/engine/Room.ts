@@ -135,7 +135,7 @@ export class Room {
     if (!player) return;
     const wasHost = player.isHost;
     player.isHost = false;
-    if (this.isActive() && isContestant(player)) this.retireFromGame(player);
+    if (this.isActive() && isContestant(player)) this.retireFromGame(player, now);
     else this.players.delete(id);
     if (wasHost) this.transferHost();
     this.endGameIfDecided();
@@ -233,10 +233,14 @@ export class Room {
 
   private advanceGame(now: number): void {
     this.accrueSurvival(now);
-    this.rotateDueCaptureCodes(now);
     if (this.endGameIfDecided()) return;
-    if (this.phase === 'HIDING' && this.isPhaseOver(now)) this.enterHunting(now);
-    if (this.phase === 'HUNTING') this.runHunting(now);
+    if (this.phase === 'HIDING' && this.isPhaseOver(now)) this.enterHunting();
+    if (this.phase === 'HUNTING' && this.isPhaseOver(now)) {
+      this.endGame('TIME_UP');
+      return;
+    }
+    this.rotateDueCaptureCodes(now);
+    if (this.phase === 'HUNTING') this.runRadar(now);
   }
 
   private accrueSurvival(now: number): void {
@@ -249,18 +253,21 @@ export class Room {
     return this.phaseEndsAtMs !== null && now >= this.phaseEndsAtMs;
   }
 
-  private enterHunting(now: number): void {
-    const radarIntervalMs = this.config.radarIntervalSec * MS_PER_SECOND;
+  private enterHunting(): void {
+    const huntStartMs = this.phaseEndsAtMs!;
     this.phase = 'HUNTING';
-    this.phaseEndsAtMs = now + this.config.gameDurationSec * MS_PER_SECOND;
-    this.nextRadarAtMs = this.config.radarFirstPulseImmediate ? now : now + radarIntervalMs;
+    this.phaseEndsAtMs = huntStartMs + this.config.gameDurationSec * MS_PER_SECOND;
+    this.nextRadarAtMs = this.config.radarFirstPulseImmediate ? huntStartMs : huntStartMs + this.radarIntervalMs();
     this.dirty = true;
   }
 
-  private runHunting(now: number): void {
+  private radarIntervalMs(): number {
+    return this.config.radarIntervalSec * MS_PER_SECOND;
+  }
+
+  private runRadar(now: number): void {
     if (this.radarActiveUntilMs !== null && now >= this.radarActiveUntilMs) this.endRadarReveal();
-    if (this.nextRadarAtMs !== null && now >= this.nextRadarAtMs) this.pulseRadar(now);
-    if (this.isPhaseOver(now)) this.endGame('TIME_UP');
+    if (this.nextRadarAtMs !== null && now >= this.nextRadarAtMs) this.pulseRadar(this.nextRadarAtMs);
   }
 
   private endRadarReveal(): void {
@@ -268,9 +275,9 @@ export class Room {
     this.dirty = true;
   }
 
-  private pulseRadar(now: number): void {
-    this.radarActiveUntilMs = now + this.config.radarRevealSec * MS_PER_SECOND;
-    this.nextRadarAtMs = now + this.config.radarIntervalSec * MS_PER_SECOND;
+  private pulseRadar(scheduledAtMs: number): void {
+    this.radarActiveUntilMs = scheduledAtMs + this.config.radarRevealSec * MS_PER_SECOND;
+    this.nextRadarAtMs = scheduledAtMs + this.radarIntervalMs();
     this.emit('ALL', 'radar:pulse', { activeUntilMs: this.radarActiveUntilMs });
     this.dirty = true;
   }
@@ -289,10 +296,11 @@ export class Room {
     if (payload) this.emit([id], 'player:capture_code', payload);
   }
 
-  private retireFromGame(player: Player): void {
+  private retireFromGame(player: Player, now: number): void {
+    if (this.isRunning()) this.accrueSurvival(now);
     if (player.status === 'ALIVE') this.eliminate(player, 'LEFT');
     player.isConnected = false;
-    player.disconnectedAtMs = null;
+    player.disconnectedAtMs = now;
   }
 
   private eliminate(player: Player, reason: CaptureReason): void {

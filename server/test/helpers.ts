@@ -43,5 +43,5 @@ export function huntingRoom(o: Parameters<typeof startedRoom>[0] = {}) {
   return room;
 }
 
-export const emitted =(effects: Effect[], event: ServerEventName) =>
+export const emitted = (effects: Effect[], event: ServerEventName) =>
   effects.filter((e): e is Extract<Effect, { type: 'emit' }> => e.type === 'emit' && e.event === event);
