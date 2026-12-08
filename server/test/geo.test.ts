@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { haversineMeters, isOutsideFence, hasNegligibleArea, narrowestWidthMeters, polygonSelfIntersects } from '../src/engine/geo.js';
+import { haversineMeters, isOutsideFence, averageWidthMeters, hasNegligibleArea, narrowestWidthMeters, polygonSelfIntersects } from '../src/engine/geo.js';
 import { rectangleNearTaipei, nearTaipei } from './helpers.js';
 import type { GeofenceConfig } from '../src/types/protocol.js';
 
@@ -130,5 +130,21 @@ describe('narrowestWidthMeters does not depend on how the fence is rotated', () 
   it('a 300 m square traced with collinear extra vertices measures 300 m at every rotation and winding', () => {
     const traced = [[0, 0], [150, 0], [300, 0], [300, 100], [300, 108], [300, 300], [0, 300]] as const;
     expect(mismeasuredAngles(traced, 300)).toEqual([]);
+  });
+});
+
+describe('averageWidthMeters (2 x area / perimeter, near Taipei)', () => {
+  const square = rectangleNearTaipei(300, 300);
+  it.each([
+    ['300 m square', 150, square],
+    ['300 m square wound the other way', 150, [...square].reverse()],
+    ['300 m square with extra collinear vertices', 150, [
+      nearTaipei(0, 0), nearTaipei(150, 0), nearTaipei(300, 0), nearTaipei(300, 100), nearTaipei(300, 108),
+      nearTaipei(300, 300), nearTaipei(0, 300),
+    ]],
+    ['1 km x 1.1 m strip', (2 * 1000 * 1.1) / 2002.2, rectangleNearTaipei(1000, 1.1)],
+    ['1 km x 25 m strip', (2 * 1000 * 25) / 2050, rectangleNearTaipei(1000, 25)],
+  ])('%s averages %s m wide', (_name, expectedMeters, vertices) => {
+    expect(averageWidthMeters(vertices)).toBeCloseTo(expectedMeters, 1);
   });
 });

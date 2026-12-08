@@ -113,6 +113,12 @@ const runOpposite = (aStart: PlanarPoint, aEnd: PlanarPoint, bStart: PlanarPoint
   return dot / (planarDistance(aStart, aEnd) * planarDistance(bStart, bEnd)) < -Math.SQRT1_2;
 };
 
+export function averageWidthMeters(vertices: LatLng[]): number {
+  const ring = projectPolygon(vertices);
+  const perimeter = ring.reduce((sum, point, i) => sum + planarDistance(point, ring[(i + 1) % ring.length]), 0);
+  return Math.abs(doubledSignedArea(ring)) / perimeter;
+}
+
 export function narrowestWidthMeters(vertices: LatLng[]): number {
   const ring = projectPolygon(vertices);
   const count = ring.length;

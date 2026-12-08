@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { DEFAULT_CONFIG, mergeConfig } from '../src/engine/config.js';
 import { nearTaipei, rectangleNearTaipei } from './helpers.js';
-import { narrowestWidthMeters } from '../src/engine/geo.js';
+import { averageWidthMeters, narrowestWidthMeters } from '../src/engine/geo.js';
 import type { LatLng } from '../src/types/protocol.js';
 
 const circle = { type: 'CIRCLE', center: { lat: 25, lng: 121 }, radiusMeters: 300, bufferMeters: 15 };
@@ -105,24 +105,29 @@ describe('mergeConfig', () => {
     const line = { type: 'POLYGON', bufferMeters: 15, vertices };
     expect(err({ geofence: line })).toBe('INVALID_GEOFENCE');
   });
-  it('rejects a polygon narrower than 20 m with INVALID_GEOFENCE and says why', () => {
-    const narrow = { type: 'POLYGON', bufferMeters: 15, vertices: rectangleNearTaipei(200, 19.9) };
-    expect(mergeConfig(DEFAULT_CONFIG, { geofence: narrow })).toEqual({
-      ok: false, errorCode: 'INVALID_GEOFENCE', message: 'polygon must be at least 20 m wide at its narrowest',
-    });
+  const polygon = (vertices: readonly LatLng[]) => ({ type: 'POLYGON', bufferMeters: 15, vertices });
+  const rejection = (message: string) => ({ ok: false, errorCode: 'INVALID_GEOFENCE', message });
+  it('rejects a 1 km x 1.1 m strip because it averages under 20 m wide', () => {
+    expect(mergeConfig(DEFAULT_CONFIG, { geofence: polygon(rectangleNearTaipei(1000, 1.1)) }))
+      .toEqual(rejection('polygon must average at least 20 m wide'));
   });
-  it('accepts a polygon exactly 20 m wide', () => {
+  it('rejects an hourglass that averages wide enough but has a 10 m neck', () => {
+    const hourglass = [
+      nearTaipei(0, 0), nearTaipei(200, 0), nearTaipei(105, 100), nearTaipei(200, 200), nearTaipei(0, 200), nearTaipei(95, 100),
+    ];
+    expect(averageWidthMeters(hourglass)).toBeGreaterThan(20);
+    expect(mergeConfig(DEFAULT_CONFIG, { geofence: polygon(hourglass) }))
+      .toEqual(rejection('polygon must be at least 20 m wide at its narrowest'));
+  });
+  it('accepts a square whose spike comes exactly 20 m from the far side', () => {
     const twentyMetersOfLatitude = ((20 / 6_371_000) * 180) / Math.PI;
     const vertices = [
-      { lat: 0, lng: 0 }, { lat: 0, lng: 0.01 }, { lat: twentyMetersOfLatitude, lng: 0.01 }, { lat: twentyMetersOfLatitude, lng: 0 },
+      { lat: 0, lng: 0 }, { lat: 0, lng: 0.009 }, { lat: 0.009, lng: 0.009 }, { lat: twentyMetersOfLatitude, lng: 0.0045 }, { lat: 0.009, lng: 0 },
     ];
     expect(narrowestWidthMeters(vertices)).toBe(20);
-    expect(err({ geofence: { type: 'POLYGON', bufferMeters: 15, vertices } })).toBe('ok');
+    expect(err({ geofence: polygon(vertices) })).toBe('ok');
   });
-  it('accepts a polygon just over 20 m wide', () => {
-    const wide = { type: 'POLYGON', bufferMeters: 15, vertices: rectangleNearTaipei(200, 20.1) };
-    expect(err({ geofence: wide })).toBe('ok');
-  });
+  it('accepts a long 25 m-wide strip', () => expect(err({ geofence: polygon(rectangleNearTaipei(1000, 25)) })).toBe('ok'));
 
   describe('wide fences traced with closely spaced vertices', () => {
     const cornerRadius = 12.8;
@@ -154,7 +159,7 @@ describe('mergeConfig', () => {
         ...quarterArc(100 + cornerRadius, 100 + cornerRadius, 270, 180), nearTaipei(100, 300), nearTaipei(0, 300),
       ]],
     ] as const;
-    const fence = (vertices: readonly LatLng[]) => ({ geofence: { type: 'POLYGON', bufferMeters: 15, vertices } });
+    const fence = (vertices: readonly LatLng[]) => ({ geofence: polygon(vertices) });
     it.each(tracedFences)('accepts %s', (_name, vertices) => expect(err(fence(vertices))).toBe('ok'));
     it.each(tracedFences)('accepts %s wound the other way', (_name, vertices) => {
       expect(err(fence([...vertices].reverse()))).toBe('ok');

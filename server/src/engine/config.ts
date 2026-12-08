@@ -1,5 +1,5 @@
 import type { GeofenceConfig, LatLng, RoomConfig } from '../types/protocol.js';
-import { hasNegligibleArea, narrowestWidthMeters, polygonSelfIntersects } from './geo.js';
+import { averageWidthMeters, hasNegligibleArea, narrowestWidthMeters, polygonSelfIntersects } from './geo.js';
 
 export const DEFAULT_CONFIG: RoomConfig = {
   geofence: null, hidingDurationSec: 180, gameDurationSec: 1800, radarIntervalSec: 180, radarRevealSec: 12,
@@ -77,6 +77,9 @@ function parsePolygon({ vertices, bufferMeters }: GeofenceConfig): GeofenceParse
   if (!hasValidVertices) return invalidGeofence(`polygon needs ${minVertices}-${maxVertices} valid vertices`);
   if (hasNegligibleArea(vertices)) return invalidGeofence('polygon must enclose an area');
   if (polygonSelfIntersects(vertices)) return invalidGeofence('polygon must not self-intersect');
+  if (averageWidthMeters(vertices) < MIN_FENCE_WIDTH_METERS) {
+    return invalidGeofence(`polygon must average at least ${MIN_FENCE_WIDTH_METERS} m wide`);
+  }
   if (narrowestWidthMeters(vertices) < MIN_FENCE_WIDTH_METERS) {
     return invalidGeofence(`polygon must be at least ${MIN_FENCE_WIDTH_METERS} m wide at its narrowest`);
   }
