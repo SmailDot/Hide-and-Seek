@@ -38,7 +38,7 @@ function distanceToSegmentMeters(point: LatLng, segmentStart: LatLng, segmentEnd
   return Math.hypot(start.x + closestFraction * dx, start.y + closestFraction * dy);
 }
 
-export function pointInPolygon(point: LatLng, vertices: LatLng[]): boolean {
+function pointInPolygon(point: LatLng, vertices: LatLng[]): boolean {
   let inside = false;
   for (let i = 0, previous = vertices.length - 1; i < vertices.length; previous = i++) {
     const a = vertices[i];

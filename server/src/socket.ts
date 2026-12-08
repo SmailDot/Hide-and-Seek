@@ -3,10 +3,10 @@ import type { Effect, Room } from './engine/Room.js';
 import type { RoomManager } from './engine/RoomManager.js';
 import { buildRoomState } from './engine/visibility.js';
 import { isRecord, parseAuth, parseLocation, parseRefereeAction } from './security/validate.js';
-import type { AckResponse, ClientAuth, ClientEventName, ServerEventName } from './types/protocol.js';
+import { type AckResponse, type ClientAuth, type ClientEventName, OK, type ServerEventName } from './types/protocol.js';
 
 export const TICK_INTERVAL_MS = 500;
-export const FULL_STATE_INTERVAL_MS = 2_000;
+const FULL_STATE_INTERVAL_MS = 2_000;
 const TICKS_PER_FULL_STATE = FULL_STATE_INTERVAL_MS / TICK_INTERVAL_MS;
 const MAX_CAPTURE_CODE_LENGTH = 200;
 const INVALID_AUTH = 'INVALID_AUTH';
@@ -14,7 +14,6 @@ const INVALID_AUTH = 'INVALID_AUTH';
 const ROOM_STATE: ServerEventName = 'room:state';
 const LOCATION_UPDATE: ClientEventName = 'location:update';
 
-const OK: AckResponse = { ok: true };
 const NOT_IN_ROOM: AckResponse = { ok: false, errorCode: 'ROOM_NOT_FOUND', message: 'not in a room' };
 const MALFORMED_PAYLOAD: AckResponse = { ok: false, errorCode: 'INVALID_ACTION', message: 'malformed payload' };
 const SERVER_FAULT: AckResponse = { ok: false, errorCode: 'INVALID_ACTION', message: 'the server could not complete this action' };
@@ -61,9 +60,8 @@ export interface SocketTiming {
   tickIntervalMs: number;
 }
 
-const DEFAULT_TIMING: SocketTiming = { clock: Date.now, tickIntervalMs: TICK_INTERVAL_MS };
 
-export function attachSocketHandlers(io: Server, manager: RoomManager, timing: SocketTiming = DEFAULT_TIMING): () => void {
+export function attachSocketHandlers(io: Server, manager: RoomManager, timing: SocketTiming): () => void {
   const { clock, tickIntervalMs } = timing;
   const isSeatedIn = (room: Room, deviceId: string) => manager.roomOf(deviceId) === room;
   const isSeatedAnywhere = (deviceId: string) => manager.roomOf(deviceId) !== undefined;

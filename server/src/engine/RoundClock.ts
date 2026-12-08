@@ -11,12 +11,12 @@ export interface RoundTiming {
   radarFirstPulseImmediate: boolean;
 }
 
-export interface RadarUpdate {
+interface RadarUpdate {
   changed: boolean;
   revealedUntilMs: number | null;
 }
 
-export const isRunningPhase = (phase: GamePhase): phase is RunningPhase => phase === 'HIDING' || phase === 'HUNTING';
+const isRunningPhase = (phase: GamePhase): phase is RunningPhase => phase === 'HIDING' || phase === 'HUNTING';
 
 export const roundTimingOf = (config: RoomConfig): RoundTiming => ({
   hidingMs: config.hidingDurationSec * MS_PER_SECOND,

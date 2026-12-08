@@ -27,8 +27,8 @@ Run the server: `cd server && npm ci && npm test && npm run dev`
 ### Data Flow
 ```mermaid
 flowchart LR
-  C[Client] -->|event| V[validate.ts]
-  V --> S[socket.ts]
+  C[Client] -->|event| S[socket.ts]
+  S -->|parse payload| V[validate.ts]
   S -->|room:* / capture / referee| M[RoomManager]
   M --> R[Room]
   R --- K[RoundClock]
@@ -42,4 +42,4 @@ flowchart LR
 - Internal: `Room` methods take `now` and emit `Effect`s; only `socket.ts` touches Socket.IO; only `index.ts` reads the real clock; visibility filtering only in `visibility.ts`.
 
 ### Last Updated
-2026-12-08 — initial Phase 1 server
+2026-12-08 — initial Phase 1 server; final-review polish (socket.ts calls validate.ts, dead teammates lose team vision, graceful SIGTERM/SIGINT shutdown)

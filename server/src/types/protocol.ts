@@ -108,6 +108,8 @@ export interface AckResponse<T = undefined> {
   message?: string;
 }
 
+export const OK: AckResponse = Object.freeze({ ok: true });
+
 export interface PlayerEndStat {
   playerId: string;
   nickname: string;

@@ -49,7 +49,7 @@ const isStringArray = (value: unknown): value is string[] =>
 
 const pickLatLng = ({ lat, lng }: LatLng): LatLng => ({ lat, lng });
 
-export function parseGeofence(input: unknown): GeofenceParseResult {
+function parseGeofence(input: unknown): GeofenceParseResult {
   if (typeof input !== 'object' || input === null) return invalidGeofence('geofence must be an object');
   const fence = input as GeofenceConfig;
   if (!isNumberInRange(fence.bufferMeters, FENCE_BUFFER_RANGE_METERS)) {

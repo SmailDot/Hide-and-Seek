@@ -6,6 +6,7 @@ import type {
   GamePausedPayload, GamePhase, LocationUpdatePayload, OobWarningPayload, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation,
   PlayerRole, PlayerStatus, RefereeAction, RefereeActionPayload, RefereeBroadcastPayload, RoomConfig, ServerEventName,
 } from '../types/protocol.js';
+import { OK } from '../types/protocol.js';
 import { type CaptureCode, parseCaptureCode } from './captureCode.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
 import { haversineMeters, isOutsideFence } from './geo.js';
@@ -13,10 +14,10 @@ import { RoundClock, roundTimingOf, type RunningPhase } from './RoundClock.js';
 import { MS_PER_SECOND, shiftedBy } from './time.js';
 
 export const RECONNECT_GRACE_MS = 180_000;
-export const HOST_TRANSFER_MS = 60_000;
-export const CAPTURE_MAX_DISTANCE_M = 60;
-export const LOCATION_FRESH_MS = 30_000;
-export const GOOD_ACCURACY_M = 50;
+const HOST_TRANSFER_MS = 60_000;
+const CAPTURE_MAX_DISTANCE_M = 60;
+const LOCATION_FRESH_MS = 30_000;
+const GOOD_ACCURACY_M = 50;
 
 const MIN_CONTESTANTS = 2;
 const MIN_LOCATION_INTERVAL_MS = 500;
@@ -57,7 +58,6 @@ export interface Player {
   speed: SpeedTracker;
 }
 
-const OK: AckResponse = Object.freeze({ ok: true });
 const fail = (errorCode: ErrorCode, message: string): AckResponse => ({ ok: false, errorCode, message });
 
 export const isReferee = (player: Player) => player.role === 'REFEREE';

@@ -1,4 +1,5 @@
-import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
+import type { EventEmitter } from 'node:events';
+import { createServer,type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { Server } from 'socket.io';
@@ -12,13 +13,14 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
-export interface ServerOptions {
+interface ServerOptions {
   manager?: RoomManager;
   tickIntervalMs?: number;
 }
 
 export const MAX_PAYLOAD_BYTES = 16 * 1024;
 const HEALTH_PATH = '/health';
+const SHUTDOWN_SIGNALS = ['SIGTERM', 'SIGINT'] as const;
 const PING_INTERVAL_MS = 25_000;
 const PING_TIMEOUT_MS = 20_000;
 const DEFAULT_PORT = 3000;
@@ -68,12 +70,34 @@ export function corsOriginsFrom(configured: string | undefined): CorsOrigin[] {
   return [...listed, LOCALHOST_ORIGIN];
 }
 
+type SignalSource = Pick<EventEmitter, 'once'>;
+
+export function closeOnShutdownSignals(
+  server: RunningServer,
+  signals: SignalSource = process,
+  exit: (code: number) => void = (code) => process.exit(code),
+): void {
+  const shutDown = () => {
+    server.close().then(
+      () => exit(0),
+      (error) => {
+        console.error('hide-and-seek server failed to close cleanly', error);
+        exit(1);
+      },
+    );
+  };
+  for (const signal of SHUTDOWN_SIGNALS) signals.once(signal, shutDown);
+}
+
 const isRunDirectly = () => process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 
 if (isRunDirectly()) {
   const port = Number(process.env.PORT ?? DEFAULT_PORT);
   startServer(port, corsOriginsFrom(process.env.CORS_ORIGINS))
-    .then((server) => console.log(`hide-and-seek server listening on :${server.port}`))
+    .then((server) => {
+      closeOnShutdownSignals(server);
+      console.log(`hide-and-seek server listening on :${server.port}`);
+    })
     .catch((error) => {
       console.error('hide-and-seek server failed to start', error);
       process.exitCode = 1;

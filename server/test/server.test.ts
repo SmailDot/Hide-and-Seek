@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { io as connect, type Socket } from 'socket.io-client';
 import { RoomManager } from '../src/engine/RoomManager.js';
+import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
-import { listen, MAX_PAYLOAD_BYTES, startServer } from '../src/index.js';
+import { closeOnShutdownSignals, corsOriginsFrom, listen, MAX_PAYLOAD_BYTES, startServer } from '../src/index.js';
 import { TICK_INTERVAL_MS } from '../src/socket.js';
 import type { PlayerPublicState, RoomStatePayload } from '../src/types/protocol.js';
 import { fence } from './helpers.js';
@@ -355,6 +356,36 @@ describe('periodic state', () => {
       logError.mockRestore();
     }
   }, SLOW_TEST_MS);
+});
+
+describe('graceful shutdown', () => {
+  it.each(['SIGTERM', 'SIGINT'])('closes the server and exits with 0 on %s', async (signal) => {
+    const stoppable = await startServer(0, []);
+    const signals = new EventEmitter();
+    const exitCode = new Promise<number>((resolve) => closeOnShutdownSignals(stoppable, signals, resolve));
+    signals.emit(signal);
+    expect(await exitCode).toBe(0);
+    await expect(fetch(`http://localhost:${stoppable.port}/health`)).rejects.toThrow();
+  });
+});
+
+describe('corsOriginsFrom', () => {
+  const allows = (origins: (string | RegExp)[], origin: string) =>
+    origins.some((allowed) => (typeof allowed === 'string' ? allowed === origin : allowed.test(origin)));
+
+  it('defaults to the production origin plus localhost', () => {
+    const origins = corsOriginsFrom(undefined);
+    expect(allows(origins, 'https://play.aidot.me')).toBe(true);
+    expect(allows(origins, 'http://localhost:5173')).toBe(true);
+    expect(allows(origins, 'http://localhost')).toBe(true);
+  });
+  it('trims a comma list and drops blank entries', () => {
+    expect(corsOriginsFrom(' https://a.example , ,https://b.example ').filter((o) => typeof o === 'string'))
+      .toEqual(['https://a.example', 'https://b.example']);
+  });
+  it.each(['https://evil.example', 'http://localhost.evil.example', 'https://localhost:5173'])('rejects %s', (origin) => {
+    expect(allows(corsOriginsFrom('https://a.example'), origin)).toBe(false);
+  });
 });
 
 describe('listen', () => {

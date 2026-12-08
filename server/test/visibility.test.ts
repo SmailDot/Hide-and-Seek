@@ -119,6 +119,28 @@ describe('buildRoomState visibility', () => {
   it('a captured human still sees their own location', () => {
     expect(view(scene(), 'p3').p3.location).not.toBeNull();
   });
+  it('a captured human sees no living teammate location or boundary status', () => {
+    const room = scene();
+    move(room, 'p2', 220, T + 2000);
+    const v = view(room, 'p3', T + 2000);
+    expect(v.p3.status).toBe('CAPTURED');
+    expect(v.p1.location).toBeNull();
+    expect(v.p2).toMatchObject({ location: null, isOutOfBounds: false, oobDeadlineMs: null });
+  });
+  it('a human eliminated for staying out of bounds sees no teammate location but still sees their own', () => {
+    const room = huntingRoom({ players: 4, config: { oobPenalty: 'ELIMINATE' } });
+    for (const [id, north] of [['p1', 10], ['p2', 20], ['p3', 220]] as const) move(room, id, north, T);
+    room.tick(T + 15_000);
+    const v = view(room, 'p3', T + 15_000);
+    expect(v.p3.status).toBe('ELIMINATED');
+    expect(v.p3.location).not.toBeNull();
+    expect(v.p1.location).toBeNull();
+  });
+  it('reports no next radar pulse while PAUSED', () => {
+    const room = scene();
+    room.refereeAction('r0', { action: 'PAUSE' }, T + 2000);
+    expect(buildRoomState(room, 'p1', T + 3000).nextRadarAtMs).toBeNull();
+  });
   it('an ENDED room reports no phase deadline, pause or radar timing', () => {
     const room = scene();
     room.refereeAction('r0', { action: 'END_GAME' }, T + 2000);
