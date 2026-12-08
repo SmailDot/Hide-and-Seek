@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { haversineMeters, isOutsideFence, isZeroAreaPolygon, polygonSelfIntersects } from '../src/engine/geo.js';
+import { haversineMeters, isOutsideFence, hasNegligibleArea, polygonSelfIntersects } from '../src/engine/geo.js';
 import type { GeofenceConfig } from '../src/types/protocol.js';
 
 const M = 1 / 111_195;
@@ -56,11 +56,33 @@ describe('polygonSelfIntersects – degenerate shapes', () => {
   });
 });
 
-describe('isZeroAreaPolygon', () => {
-  it('three collinear points have zero area', () => {
-    expect(isZeroAreaPolygon([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }])).toBe(true);
+describe('hasNegligibleArea', () => {
+  it('three collinear points have negligible area', () => {
+    expect(hasNegligibleArea([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }])).toBe(true);
   });
   it('a real triangle has area', () => {
-    expect(isZeroAreaPolygon([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 1, lng: 0 }])).toBe(false);
+    expect(hasNegligibleArea([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 1, lng: 0 }])).toBe(false);
+  });
+});
+
+describe('degenerate polygons at real-world coordinates', () => {
+  const a = { lat: 22.6123, lng: 120.3011 };
+  const b = { lat: 22.6211, lng: 120.3187 };
+  const between = (fraction: number) => ({ lat: a.lat + fraction * (b.lat - a.lat), lng: a.lng + fraction * (b.lng - a.lng) });
+  const fractions = Array.from({ length: 99 }, (_, i) => (i + 1) / 100);
+
+  it('collinear triangle is negligible for every interpolated third point', () => {
+    const accepted = fractions.filter((fraction) => !hasNegligibleArea([a, b, between(fraction)]));
+    expect(accepted).toEqual([]);
+  });
+  it('vertex interpolated onto a non-adjacent edge is detected as a touch', () => {
+    const notch = (touch: { lat: number; lng: number }) =>
+      [a, b, { lat: 22.615, lng: 120.33 }, touch, { lat: 22.606, lng: 120.3011 }];
+    const missed = fractions.filter((fraction) => !polygonSelfIntersects(notch(between(fraction))));
+    expect(missed).toEqual([]);
+  });
+  it('a 100 m x 100 m square is not negligible', () => {
+    const side = 100 / 111_195;
+    expect(hasNegligibleArea([a, { lat: a.lat, lng: a.lng + side }, { lat: a.lat + side, lng: a.lng + side }, { lat: a.lat + side, lng: a.lng }])).toBe(false);
   });
 });

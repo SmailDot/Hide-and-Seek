@@ -1,11 +1,15 @@
 import type { GeofenceConfig, LatLng } from '../types/protocol.js';
 
 const EARTH_RADIUS_METERS = 6_371_000;
+const MIN_FENCE_AREA_SQ_METERS = 1;
+const TOUCH_TOLERANCE_METERS = 0.5;
 
 interface PlanarPoint {
   x: number;
   y: number;
 }
+
+const clampToUnit = (value: number) => Math.max(0, Math.min(1, value));
 
 const toRadians = (degrees: number) => (degrees * Math.PI) / 180;
 
@@ -30,8 +34,7 @@ function distanceToSegmentMeters(point: LatLng, segmentStart: LatLng, segmentEnd
   const dx = end.x - start.x;
   const dy = end.y - start.y;
   const lengthSquared = dx * dx + dy * dy;
-  const projectionOntoSegment = -(start.x * dx + start.y * dy) / lengthSquared;
-  const closestFraction = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1, projectionOntoSegment));
+  const closestFraction = lengthSquared === 0 ? 0 : clampToUnit(-(start.x * dx + start.y * dy) / lengthSquared);
   return Math.hypot(start.x + closestFraction * dx, start.y + closestFraction * dy);
 }
 
@@ -68,12 +71,8 @@ export function isOutsideFence(fence: GeofenceConfig, point: LatLng): boolean {
 const orientation = (a: LatLng, b: LatLng, c: LatLng) =>
   Math.sign((b.lng - a.lng) * (c.lat - a.lat) - (b.lat - a.lat) * (c.lng - a.lng));
 
-const isWithinBounds = (value: number, a: number, b: number) => value >= Math.min(a, b) && value <= Math.max(a, b);
-
 const liesOnSegment = (point: LatLng, start: LatLng, end: LatLng) =>
-  orientation(start, end, point) === 0
-  && isWithinBounds(point.lat, start.lat, end.lat)
-  && isWithinBounds(point.lng, start.lng, end.lng);
+  distanceToSegmentMeters(point, start, end) <= TOUCH_TOLERANCE_METERS;
 
 const segmentsProperlyCross = (a: LatLng, b: LatLng, c: LatLng, d: LatLng) =>
   orientation(a, b, c) * orientation(a, b, d) < 0 && orientation(c, d, a) * orientation(c, d, b) < 0;
@@ -83,12 +82,13 @@ const segmentsIntersect = (a: LatLng, b: LatLng, c: LatLng, d: LatLng) =>
   || liesOnSegment(c, a, b) || liesOnSegment(d, a, b)
   || liesOnSegment(a, c, d) || liesOnSegment(b, c, d);
 
-export function isZeroAreaPolygon(vertices: LatLng[]): boolean {
-  const doubledArea = vertices.reduce((sum, a, i) => {
-    const b = vertices[(i + 1) % vertices.length];
-    return sum + (a.lng * b.lat - b.lng * a.lat);
+export function hasNegligibleArea(vertices: LatLng[]): boolean {
+  const planar = vertices.map((vertex) => projectToMeters(vertex, vertices[0]));
+  const doubledArea = planar.reduce((sum, a, i) => {
+    const b = planar[(i + 1) % planar.length];
+    return sum + (a.x * b.y - b.x * a.y);
   }, 0);
-  return doubledArea === 0;
+  return Math.abs(doubledArea) / 2 < MIN_FENCE_AREA_SQ_METERS;
 }
 
 export function polygonSelfIntersects(vertices: LatLng[]): boolean {

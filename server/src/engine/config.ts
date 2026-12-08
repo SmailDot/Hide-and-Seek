@@ -1,5 +1,5 @@
 import type { GeofenceConfig, LatLng, RoomConfig } from '../types/protocol.js';
-import { isZeroAreaPolygon, polygonSelfIntersects } from './geo.js';
+import { hasNegligibleArea, polygonSelfIntersects } from './geo.js';
 
 export const DEFAULT_CONFIG: RoomConfig = {
   geofence: null, hidingDurationSec: 180, gameDurationSec: 1800, radarIntervalSec: 180, radarRevealSec: 12,
@@ -74,7 +74,7 @@ function parsePolygon({ vertices, bufferMeters }: GeofenceConfig): GeofenceParse
     && vertices.length >= minVertices && vertices.length <= maxVertices
     && vertices.every(isLatLng);
   if (!hasValidVertices) return invalidGeofence(`polygon needs ${minVertices}-${maxVertices} valid vertices`);
-  if (isZeroAreaPolygon(vertices)) return invalidGeofence('polygon must enclose an area');
+  if (hasNegligibleArea(vertices)) return invalidGeofence('polygon must enclose an area');
   if (polygonSelfIntersects(vertices)) return invalidGeofence('polygon must not self-intersect');
   return { ok: true, geofence: { type: 'POLYGON', vertices: vertices.map(pickLatLng), bufferMeters } };
 }
@@ -89,20 +89,20 @@ function findIntegerFieldError(config: RoomConfig): string | null {
   return null;
 }
 
-function findEnumOrFlagError(config: RoomConfig): string | null {
+function findTypeError(config: RoomConfig): string | null {
   if (typeof config.radarFirstPulseImmediate !== 'boolean' || typeof config.allowManualGhostPick !== 'boolean') {
     return 'flags must be boolean';
   }
   if (config.oobPenalty !== 'CONVERT_TO_GHOST' && config.oobPenalty !== 'ELIMINATE') return 'invalid oobPenalty';
   if (config.captureMode !== 'INFECTION' && config.captureMode !== 'ELIMINATION') return 'invalid captureMode';
+  if (config.selectedGhostIds !== undefined && !isStringArray(config.selectedGhostIds)) {
+    return 'selectedGhostIds must be string[]';
+  }
   return null;
 }
 
 function findCrossFieldError(config: RoomConfig): string | null {
   if (config.radarRevealSec >= config.radarIntervalSec) return 'radarRevealSec must be < radarIntervalSec';
-  if (config.selectedGhostIds !== undefined && !isStringArray(config.selectedGhostIds)) {
-    return 'selectedGhostIds must be string[]';
-  }
   return null;
 }
 
@@ -113,7 +113,7 @@ export function mergeConfig(base: RoomConfig, patch: unknown): ConfigResult {
   if (unknownField) return invalidConfig(`unknown field ${unknownField}`);
 
   const merged: RoomConfig = { ...base, ...(patch as Partial<RoomConfig>) };
-  const fieldError = findIntegerFieldError(merged) ?? findEnumOrFlagError(merged) ?? findCrossFieldError(merged);
+  const fieldError = findIntegerFieldError(merged) ?? findTypeError(merged) ?? findCrossFieldError(merged);
   if (fieldError) return invalidConfig(fieldError);
 
   if (merged.geofence === null) return { ok: true, config: merged };
