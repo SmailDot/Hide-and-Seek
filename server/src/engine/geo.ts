@@ -40,8 +40,9 @@ export function pointInPolygon(point: LatLng, vertices: LatLng[]): boolean {
     const a = vertices[i];
     const b = vertices[previous];
     const straddlesPointLatitude = a.lat > point.lat !== b.lat > point.lat;
+    if (!straddlesPointLatitude) continue;
     const lngOfEdgeAtPointLat = ((b.lng - a.lng) * (point.lat - a.lat)) / (b.lat - a.lat) + a.lng;
-    if (straddlesPointLatitude && point.lng < lngOfEdgeAtPointLat) inside = !inside;
+    if (point.lng < lngOfEdgeAtPointLat) inside = !inside;
   }
   return inside;
 }
@@ -66,8 +67,28 @@ export function isOutsideFence(fence: GeofenceConfig, point: LatLng): boolean {
 const orientation = (a: LatLng, b: LatLng, c: LatLng) =>
   Math.sign((b.lng - a.lng) * (c.lat - a.lat) - (b.lat - a.lat) * (c.lng - a.lng));
 
-const segmentsCross = (a: LatLng, b: LatLng, c: LatLng, d: LatLng) =>
+const isWithinBounds = (value: number, a: number, b: number) => value >= Math.min(a, b) && value <= Math.max(a, b);
+
+const liesOnSegment = (point: LatLng, start: LatLng, end: LatLng) =>
+  orientation(start, end, point) === 0
+  && isWithinBounds(point.lat, start.lat, end.lat)
+  && isWithinBounds(point.lng, start.lng, end.lng);
+
+const segmentsProperlyCross = (a: LatLng, b: LatLng, c: LatLng, d: LatLng) =>
   orientation(a, b, c) * orientation(a, b, d) < 0 && orientation(c, d, a) * orientation(c, d, b) < 0;
+
+const segmentsIntersect = (a: LatLng, b: LatLng, c: LatLng, d: LatLng) =>
+  segmentsProperlyCross(a, b, c, d)
+  || liesOnSegment(c, a, b) || liesOnSegment(d, a, b)
+  || liesOnSegment(a, c, d) || liesOnSegment(b, c, d);
+
+export function isZeroAreaPolygon(vertices: LatLng[]): boolean {
+  const doubledArea = vertices.reduce((sum, a, i) => {
+    const b = vertices[(i + 1) % vertices.length];
+    return sum + (a.lng * b.lat - b.lng * a.lat);
+  }, 0);
+  return doubledArea === 0;
+}
 
 export function polygonSelfIntersects(vertices: LatLng[]): boolean {
   const count = vertices.length;
@@ -75,7 +96,7 @@ export function polygonSelfIntersects(vertices: LatLng[]): boolean {
     for (let j = i + 1; j < count; j++) {
       const sharesVertex = j === i + 1 || (i === 0 && j === count - 1);
       if (sharesVertex) continue;
-      if (segmentsCross(vertices[i], vertices[(i + 1) % count], vertices[j], vertices[(j + 1) % count])) return true;
+      if (segmentsIntersect(vertices[i], vertices[(i + 1) % count], vertices[j], vertices[(j + 1) % count])) return true;
     }
   }
   return false;

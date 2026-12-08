@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { haversineMeters, isOutsideFence, polygonSelfIntersects } from '../src/engine/geo.js';
+import { haversineMeters, isOutsideFence, isZeroAreaPolygon, polygonSelfIntersects } from '../src/engine/geo.js';
 import type { GeofenceConfig } from '../src/types/protocol.js';
 
 const M = 1 / 111_195;
@@ -38,5 +38,29 @@ describe('polygonSelfIntersects', () => {
   });
   it('triangle never self-intersects', () => {
     expect(polygonSelfIntersects([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 1, lng: 0 }])).toBe(false);
+  });
+});
+
+describe('polygonSelfIntersects – degenerate shapes', () => {
+  it('vertex touching a non-adjacent edge (T-touch) self-intersects', () => {
+    const tTouch = [{ lat: 0, lng: 0 }, { lat: 0, lng: 2 }, { lat: 2, lng: 2 }, { lat: 2, lng: 0 }, { lat: 0, lng: 1 }, { lat: 1, lng: 1 }];
+    expect(polygonSelfIntersects(tTouch)).toBe(true);
+  });
+  it('duplicate consecutive vertex self-intersects', () => {
+    const duplicated = [{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 1 }, { lat: 1, lng: 1 }, { lat: 1, lng: 0 }];
+    expect(polygonSelfIntersects(duplicated)).toBe(true);
+  });
+  it('overlapping collinear edges self-intersect', () => {
+    const folded = [{ lat: 0, lng: 0 }, { lat: 0, lng: 2 }, { lat: 1, lng: 2 }, { lat: 0, lng: 1 }];
+    expect(polygonSelfIntersects(folded)).toBe(true);
+  });
+});
+
+describe('isZeroAreaPolygon', () => {
+  it('three collinear points have zero area', () => {
+    expect(isZeroAreaPolygon([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 0, lng: 2 }])).toBe(true);
+  });
+  it('a real triangle has area', () => {
+    expect(isZeroAreaPolygon([{ lat: 0, lng: 0 }, { lat: 0, lng: 1 }, { lat: 1, lng: 0 }])).toBe(false);
   });
 });
