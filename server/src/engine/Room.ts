@@ -355,7 +355,7 @@ export class Room {
 
   private knockOut(player: Player, reason: CaptureReason): void {
     this.captureCodes.revoke(player.id);
-    if (player.isOutOfBounds) this.returnInBounds(player);
+    if (player.isOutOfBounds) this.liftOutOfBounds(player);
     this.announceCapture(player, reason);
   }
 
@@ -400,7 +400,7 @@ export class Room {
     if (!fence || isReferee(player) || player.status !== 'ALIVE' || !isPreciseFix(fix.accuracy)) return;
     const isOutside = isOutsideFence(fence, fix);
     if (isOutside && !player.isOutOfBounds) this.enterOutOfBounds(player, now);
-    else if (!isOutside && player.isOutOfBounds) this.returnInBounds(player);
+    else if (!isOutside && player.isOutOfBounds) this.liftOutOfBounds(player);
   }
 
   private enterOutOfBounds(player: Player, now: number): void {
@@ -412,7 +412,7 @@ export class Room {
     this.dirty = true;
   }
 
-  private returnInBounds(player: Player): void {
+  private liftOutOfBounds(player: Player): void {
     player.isOutOfBounds = false;
     player.oobDeadlineMs = null;
     this.sendOobWarning(player);

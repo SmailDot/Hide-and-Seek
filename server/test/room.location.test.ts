@@ -293,3 +293,13 @@ describe('Room location: review fixes', () => {
     expect(room.players.get('p1')?.location?.updatedAtMs).toBe(T0 + 1500);
   });
 });
+
+describe('Room location: OOB across the HIDING → HUNTING boundary', () => {
+  it('an OOB deadline past the hiding end still applies on one stalled tick beyond the game end', () => {
+    const room = startedRoom({ players: 2 });
+    move(room, 'p1', 220, HUNT - 5000);
+    room.drainEffects();
+    room.tick(HUNT + 1_800_000 + 5000);
+    expect(emitted(room.drainEffects(), 'game:ended')[0].payload).toMatchObject({ winner: 'GHOST', reason: 'ALL_HUMANS_CAUGHT' });
+  });
+});
