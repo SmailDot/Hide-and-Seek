@@ -1,11 +1,12 @@
 import { SpeedTracker } from '../security/antiCheat.js';
 import { CaptureCodes } from '../security/captureCodes.js';
 import type {
-  AckResponse, AntiCheatFlag, CaptureCodePayload, CaptureReason, ErrorCode, GameEndReason, GameEndedPayload,
-  GamePhase, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation, PlayerRole, PlayerStatus,
-  RoomConfig, ServerEventName,
+  AckResponse, AntiCheatAlertPayload, AntiCheatFlag, CaptureCodePayload, CaptureReason, ErrorCode, GameEndReason, GameEndedPayload,
+  GamePhase, LocationUpdatePayload, OobWarningPayload, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation,
+  PlayerRole, PlayerStatus, RoomConfig, ServerEventName,
 } from '../types/protocol.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
+import { haversineMeters, isOutsideFence } from './geo.js';
 
 export const RECONNECT_GRACE_MS = 180_000;
 export const HOST_TRANSFER_MS = 60_000;
@@ -15,6 +16,7 @@ export const GOOD_ACCURACY_M = 50;
 
 const MIN_CONTESTANTS = 2;
 const MS_PER_SECOND = 1000;
+const MIN_LOCATION_INTERVAL_MS = 500;
 
 export type Effect =
   | { type: 'emit'; to: string[] | 'ALL'; event: ServerEventName; payload: unknown }
@@ -58,6 +60,11 @@ const isLivingGhost = (player: Player) => player.role === 'GHOST' && player.stat
 const disconnectedFor = (player: Player, now: number) =>
   player.disconnectedAtMs === null ? 0 : now - player.disconnectedAtMs;
 const hasDuplicates = (ids: string[]) => new Set(ids).size !== ids.length;
+const isPreciseFix = (accuracy: number) => accuracy <= GOOD_ACCURACY_M;
+const isMockFlagged = (player: Player) => player.antiCheatFlag === 'MOCK_LOCATION';
+const isThrottled = (player: Player, now: number) => now - player.lastLocationAtMs < MIN_LOCATION_INTERVAL_MS;
+const hasOverstayedGrace = (player: Player, now: number) =>
+  player.oobDeadlineMs !== null && now >= player.oobDeadlineMs;
 
 function shuffled<T>(items: T[], rng: () => number): T[] {
   const result = [...items];
@@ -182,6 +189,28 @@ export class Room {
     if (this.isRunning()) this.advanceGame(now);
   }
 
+  updateLocation(id: string, update: LocationUpdatePayload, now: number): void {
+    const player = this.players.get(id);
+    if (!player || isMockFlagged(player) || isThrottled(player, now)) return;
+    if (update.isMock) {
+      this.flagMockLocation(player);
+      return;
+    }
+    const previous = player.location;
+    const fix = { lat: update.lat, lng: update.lng };
+    const reading = player.speed.feed(fix, update.accuracy, now, this.config.maxSpeedKmh);
+    const current: PlayerLocation = {
+      ...fix, accuracy: update.accuracy, speedKmh: reading.speedKmh ?? previous?.speedKmh ?? 0, updatedAtMs: now,
+    };
+    player.location = current;
+    player.lastLocationAtMs = now;
+    if (this.isActive()) {
+      this.addDistance(player, previous, current);
+      if (reading.exceeded) this.flagSpeeding(player);
+    }
+    if (this.isRunning()) this.applyGeofence(player, current, now);
+  }
+
   captureCodeFor(id: string): CaptureCodePayload | null {
     const entry = this.captureCodes.get(id);
     if (!entry) return null;
@@ -239,6 +268,8 @@ export class Room {
       this.endGame('TIME_UP');
       return;
     }
+    this.penaliseGraceOverstays(now);
+    if (this.endGameIfDecided()) return;
     this.rotateDueCaptureCodes(now);
     if (this.phase === 'HUNTING') this.runRadar(now);
   }
@@ -315,10 +346,95 @@ export class Room {
   private eliminate(player: Player, reason: CaptureReason): void {
     player.status = 'ELIMINATED';
     this.captureCodes.revoke(player.id);
+    this.announceCapture(player, reason);
+  }
+
+  private convertToGhost(player: Player, reason: CaptureReason): void {
+    player.role = 'GHOST';
+    this.captureCodes.revoke(player.id);
+    this.announceCapture(player, reason);
+  }
+
+  private announceCapture(player: Player, reason: CaptureReason): void {
     const captured: PlayerCapturedPayload = {
       victimId: player.id, victimName: player.nickname, captorId: null, captorName: null, reason,
     };
     this.emit('ALL', 'player:captured', captured);
+  }
+
+  private addDistance(player: Player, previous: PlayerLocation | null, current: PlayerLocation): void {
+    if (previous && isPreciseFix(previous.accuracy) && isPreciseFix(current.accuracy)) {
+      player.distanceMeters += haversineMeters(previous, current);
+    }
+  }
+
+  private flagMockLocation(player: Player): void {
+    player.antiCheatFlag = 'MOCK_LOCATION';
+    this.raiseAlert(player, 'MOCK_LOCATION', 'device reported a mock location', [...this.staffIds(), player.id]);
+  }
+
+  private flagSpeeding(player: Player): void {
+    if (player.antiCheatFlag !== 'NONE') return;
+    player.antiCheatFlag = 'SPEED_EXCEEDED';
+    this.raiseAlert(player, 'SPEED_EXCEEDED', `moved faster than ${this.config.maxSpeedKmh} km/h twice in a row`);
+  }
+
+  private raiseAlert(
+    suspect: Player, flag: AntiCheatAlertPayload['flag'], detail: string, recipients = this.staffIds(),
+  ): void {
+    const alert: AntiCheatAlertPayload = { suspectId: suspect.id, nickname: suspect.nickname, flag, detail };
+    this.emit([...new Set(recipients)], 'anticheat:alert', alert);
+    this.dirty = true;
+  }
+
+  private staffIds(): string[] {
+    return [...this.players.values()].filter((player) => isReferee(player) || player.isHost).map((player) => player.id);
+  }
+
+  private applyGeofence(player: Player, fix: PlayerLocation, now: number): void {
+    const fence = this.config.geofence;
+    if (!fence || isReferee(player) || player.status !== 'ALIVE' || !isPreciseFix(fix.accuracy)) return;
+    const isOutside = isOutsideFence(fence, fix);
+    if (isOutside && !player.isOutOfBounds) this.enterOutOfBounds(player, now);
+    else if (!isOutside && player.isOutOfBounds) this.returnInBounds(player);
+  }
+
+  private enterOutOfBounds(player: Player, now: number): void {
+    const isGhost = player.role === 'GHOST';
+    player.isOutOfBounds = true;
+    player.oobDeadlineMs = isGhost ? null : now + this.config.oobGraceSec * MS_PER_SECOND;
+    this.sendOobWarning(player);
+    if (isGhost) this.raiseAlert(player, 'GHOST_OUT_OF_BOUNDS', 'ghost left the play area');
+    this.dirty = true;
+  }
+
+  private returnInBounds(player: Player): void {
+    this.clearOutOfBounds(player);
+    this.sendOobWarning(player);
+    this.dirty = true;
+  }
+
+  private clearOutOfBounds(player: Player): void {
+    player.isOutOfBounds = false;
+    player.oobDeadlineMs = null;
+  }
+
+  private sendOobWarning(player: Player): void {
+    const warning: OobWarningPayload = { isOutOfBounds: player.isOutOfBounds, deadlineMs: player.oobDeadlineMs };
+    this.emit([player.id], 'player:oob_warning', warning);
+  }
+
+  private penaliseGraceOverstays(now: number): void {
+    for (const human of this.contestants().filter(isLivingHuman)) {
+      if (hasOverstayedGrace(human, now)) this.applyOobPenalty(human);
+    }
+  }
+
+  private applyOobPenalty(human: Player): void {
+    this.clearOutOfBounds(human);
+    if (this.config.oobPenalty === 'ELIMINATE') this.eliminate(human, 'OOB_TIMEOUT');
+    else this.convertToGhost(human, 'OOB_TIMEOUT');
+    this.dirty = true;
   }
 
   private endGameIfDecided(): boolean {

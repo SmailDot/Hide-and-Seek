@@ -43,5 +43,9 @@ export function huntingRoom(o: Parameters<typeof startedRoom>[0] = {}) {
   return room;
 }
 
-export const emitted = (effects: Effect[], event: ServerEventName) =>
+export function move(room: Room, id: string, north: number, now: number, accuracy = 10, isMock = false) {
+  room.updateLocation(id, { ...at(north), accuracy, isMock, timestampMs: now }, now);
+}
+
+export const emitted =(effects: Effect[], event: ServerEventName) =>
   effects.filter((e): e is Extract<Effect, { type: 'emit' }> => e.type === 'emit' && e.event === event);

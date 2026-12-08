@@ -147,6 +147,10 @@ export interface CaptureCodePayload {
   pin4: string;
   expiresAtMs: number;
 }
+export interface OobWarningPayload {
+  isOutOfBounds: boolean;
+  deadlineMs: number | null;
+}
 export type CaptureReason = 'TAGGED' | 'OOB_TIMEOUT' | 'DISCONNECTED' | 'LEFT' | 'REFEREE';
 export interface PlayerCapturedPayload {
   victimId: string;
