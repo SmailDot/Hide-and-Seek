@@ -246,3 +246,42 @@ describe('Room end-of-game ordering and timer drift', () => {
     expect(emitted(room.drainEffects(), 'radar:pulse')[0].payload).toEqual({ activeUntilMs: HUNT + 192_000 });
   });
 });
+
+describe('Room after a tick stall', () => {
+  const pulsesOverTicks = (room: ReturnType<typeof huntingRoom>, ticks: number[]) =>
+    ticks.flatMap((now) => {
+      room.tick(now);
+      return emitted(room.drainEffects(), 'radar:pulse').map((e) => ({ now, ...(e.payload as { activeUntilMs: number }) }));
+    });
+  const everySecondFrom = (start: number, count: number) => Array.from({ length: count }, (_, i) => start + i * 1000);
+
+  it('skips missed radar slots whose reveal already passed, without a stale pulse', () => {
+    const room = huntingRoom();
+    room.tick(HUNT + 180_000);
+    room.drainEffects();
+    expect(pulsesOverTicks(room, everySecondFrom(HUNT + 780_000, 15))).toEqual([]);
+    expect(room.nextRadarAtMs).toBe(HUNT + 900_000);
+    expect(room.radarActiveUntilMs).toBeNull();
+  });
+  it('after a stall fires one pulse for the latest slot if its reveal is still running', () => {
+    const room = huntingRoom();
+    room.tick(HUNT + 180_000);
+    room.drainEffects();
+    expect(pulsesOverTicks(room, everySecondFrom(HUNT + 725_000, 15))).toEqual([
+      { now: HUNT + 725_000, activeUntilMs: HUNT + 732_000 },
+    ]);
+    expect(room.nextRadarAtMs).toBe(HUNT + 900_000);
+  });
+  it('a late final tick credits survival only up to the game deadline', () => {
+    const room = huntingRoom();
+    room.tick(HUNT + 1_805_000);
+    expect(room.players.get('p1')?.survivalMs).toBe(1_980_000);
+  });
+  it('a late tick across HIDING → HUNTING loses no survival time', () => {
+    const room = startedRoom();
+    room.tick(HUNT + 900);
+    expect(room.players.get('p1')?.survivalMs).toBe(180_900);
+    room.tick(HUNT + 10_000);
+    expect(room.players.get('p1')?.survivalMs).toBe(190_000);
+  });
+});

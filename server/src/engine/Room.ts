@@ -244,9 +244,10 @@ export class Room {
   }
 
   private accrueSurvival(now: number): void {
-    const elapsedMs = now - this.lastTickMs;
+    const accruedUntilMs = this.phase === 'HUNTING' ? Math.min(now, this.phaseEndsAtMs ?? now) : now;
+    const elapsedMs = accruedUntilMs - this.lastTickMs;
     for (const human of this.contestants().filter(isLivingHuman)) human.survivalMs += elapsedMs;
-    this.lastTickMs = now;
+    this.lastTickMs = accruedUntilMs;
   }
 
   private isPhaseOver(now: number): boolean {
@@ -267,7 +268,13 @@ export class Room {
 
   private runRadar(now: number): void {
     if (this.radarActiveUntilMs !== null && now >= this.radarActiveUntilMs) this.endRadarReveal();
-    if (this.nextRadarAtMs !== null && now >= this.nextRadarAtMs) this.pulseRadar(this.nextRadarAtMs);
+    if (this.nextRadarAtMs !== null && now >= this.nextRadarAtMs) this.pulseRadar(this.latestDueRadarSlot(now), now);
+  }
+
+  private latestDueRadarSlot(now: number): number {
+    const scheduledAtMs = this.nextRadarAtMs!;
+    const missedSlots = Math.floor((now - scheduledAtMs) / this.radarIntervalMs());
+    return scheduledAtMs + missedSlots * this.radarIntervalMs();
   }
 
   private endRadarReveal(): void {
@@ -275,11 +282,13 @@ export class Room {
     this.dirty = true;
   }
 
-  private pulseRadar(scheduledAtMs: number): void {
-    this.radarActiveUntilMs = scheduledAtMs + this.config.radarRevealSec * MS_PER_SECOND;
-    this.nextRadarAtMs = scheduledAtMs + this.radarIntervalMs();
-    this.emit('ALL', 'radar:pulse', { activeUntilMs: this.radarActiveUntilMs });
+  private pulseRadar(slotAtMs: number, now: number): void {
+    const activeUntilMs = slotAtMs + this.config.radarRevealSec * MS_PER_SECOND;
+    this.nextRadarAtMs = slotAtMs + this.radarIntervalMs();
     this.dirty = true;
+    if (activeUntilMs <= now) return;
+    this.radarActiveUntilMs = activeUntilMs;
+    this.emit('ALL', 'radar:pulse', { activeUntilMs });
   }
 
   private issueCaptureCode(id: string, now: number): void {
