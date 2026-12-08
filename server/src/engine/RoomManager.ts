@@ -1,0 +1,94 @@
+import type { AckResponse } from '../types/protocol.js';
+import { DEFAULT_CONFIG, mergeConfig } from './config.js';
+import { type JoinAuth, Room } from './Room.js';
+import { generateRoomCode } from './roomCode.js';
+
+export const ROOM_IDLE_TTL_MS = 15 * 60_000;
+
+const ROOM_NOT_FOUND: AckResponse = Object.freeze({ ok: false, errorCode: 'ROOM_NOT_FOUND', message: 'no room with that code' });
+
+const normalisedRoomCode = (code: unknown) => (typeof code === 'string' ? code.toUpperCase() : '');
+const hasConnectedPlayer = (room: Room) => [...room.players.values()].some((player) => player.isConnected);
+
+export class RoomManager {
+  readonly rooms = new Map<string, Room>();
+  private readonly roomCodeByDevice = new Map<string, string>();
+  private readonly emptySinceMs = new Map<string, number>();
+
+  constructor(private readonly rng: () => number = Math.random) {}
+
+  roomOf(deviceId: string): Room | undefined {
+    const room = this.rooms.get(this.roomCodeByDevice.get(deviceId) ?? '');
+    return room?.players.has(deviceId) ? room : undefined;
+  }
+
+  create(auth: JoinAuth, payload: { config?: unknown; joinAsReferee?: boolean }, now: number): AckResponse<{ roomCode: string }> {
+    const result = mergeConfig(DEFAULT_CONFIG, payload.config ?? {});
+    if (!result.ok) return { ok: false, errorCode: result.errorCode, message: result.message };
+    const code = generateRoomCode(this.rng, (candidate) => this.rooms.has(candidate));
+    const room = new Room(code, result.config, this.rng);
+    this.rooms.set(code, room);
+    this.seat(auth, room, payload.joinAsReferee === true, now);
+    return { ok: true, data: { roomCode: code } };
+  }
+
+  join(auth: JoinAuth, payload: { roomCode?: unknown; rolePreference?: unknown }, now: number): AckResponse {
+    const room = this.rooms.get(normalisedRoomCode(payload.roomCode));
+    if (!room) return ROOM_NOT_FOUND;
+    return this.seat(auth, room, payload.rolePreference === 'REFEREE', now);
+  }
+
+  leave(deviceId: string, now: number): void {
+    this.roomOf(deviceId)?.leave(deviceId, now);
+    this.roomCodeByDevice.delete(deviceId);
+  }
+
+  disconnect(deviceId: string, now: number): void {
+    this.roomOf(deviceId)?.setConnected(deviceId, false, now);
+  }
+
+  reconnect(deviceId: string, now: number): Room | undefined {
+    const room = this.roomOf(deviceId);
+    if (!room) {
+      this.roomCodeByDevice.delete(deviceId);
+      return undefined;
+    }
+    room.setConnected(deviceId, true, now);
+    return room;
+  }
+
+  tick(now: number): void {
+    for (const room of [...this.rooms.values()]) {
+      room.tick(now);
+      this.recordEmptiness(room, now);
+      if (this.idleMs(room.code, now) >= ROOM_IDLE_TTL_MS) this.destroy(room.code);
+    }
+  }
+
+  private seat(auth: JoinAuth, room: Room, asReferee: boolean, now: number): AckResponse {
+    const previous = this.roomOf(auth.deviceId);
+    const result = room.join(auth, asReferee, now);
+    if (!result.ok) return result;
+    if (previous && previous !== room) previous.leave(auth.deviceId, now);
+    this.roomCodeByDevice.set(auth.deviceId, room.code);
+    return result;
+  }
+
+  private recordEmptiness(room: Room, now: number): void {
+    if (hasConnectedPlayer(room)) this.emptySinceMs.delete(room.code);
+    else if (!this.emptySinceMs.has(room.code)) this.emptySinceMs.set(room.code, now);
+  }
+
+  private idleMs(code: string, now: number): number {
+    const emptySinceMs = this.emptySinceMs.get(code);
+    return emptySinceMs === undefined ? 0 : now - emptySinceMs;
+  }
+
+  private destroy(code: string): void {
+    this.rooms.delete(code);
+    this.emptySinceMs.delete(code);
+    for (const [deviceId, roomCode] of this.roomCodeByDevice) {
+      if (roomCode === code) this.roomCodeByDevice.delete(deviceId);
+    }
+  }
+}
