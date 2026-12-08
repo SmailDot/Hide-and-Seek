@@ -98,6 +98,7 @@ function findTypeError(config: RoomConfig): string | null {
   if (config.selectedGhostIds !== undefined && !isStringArray(config.selectedGhostIds)) {
     return 'selectedGhostIds must be string[]';
   }
+  if ((config.selectedGhostIds?.length ?? 0) > MAX_ROOM_PLAYERS) return `selectedGhostIds holds at most ${MAX_ROOM_PLAYERS} ids`;
   return null;
 }
 

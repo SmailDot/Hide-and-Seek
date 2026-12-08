@@ -35,25 +35,44 @@ function splitPayloadAndAck(args: unknown[]): { payload: Payload; ack: Ack | und
   return { payload: isRecord(first) ? first : {}, ack };
 }
 
-function attempt<T>(context: string, work: () => T, fallback: T): T {
+function logFailure(context: string, error: unknown): void {
+  console.error(`[socket] ${context} failed`, error);
+}
+
+function resultOrFallback<T>(context: string, work: () => T, fallback: T): T {
   try {
     return work();
   } catch (error) {
-    console.error(`[socket] ${context} failed`, error);
+    logFailure(context, error);
     return fallback;
   }
 }
 
-export function attachSocketHandlers(io: Server, manager: RoomManager, clock: () => number = Date.now): () => void {
+function runIsolated(context: string, work: () => void): void {
+  try {
+    work();
+  } catch (error) {
+    logFailure(context, error);
+  }
+}
+
+export interface SocketTiming {
+  clock: () => number;
+  tickIntervalMs: number;
+}
+
+const DEFAULT_TIMING: SocketTiming = { clock: Date.now, tickIntervalMs: TICK_INTERVAL_MS };
+
+export function attachSocketHandlers(io: Server, manager: RoomManager, timing: SocketTiming = DEFAULT_TIMING): () => void {
+  const { clock, tickIntervalMs } = timing;
   const isSeatedIn = (room: Room, deviceId: string) => manager.roomOf(deviceId) === room;
   const isSeatedAnywhere = (deviceId: string) => manager.roomOf(deviceId) !== undefined;
+  const seatedMemberIds = (room: Room) => [...room.players.keys()].filter((deviceId) => isSeatedIn(room, deviceId));
   const hasOpenSocket = (deviceId: string) => (io.sockets.adapter.rooms.get(deviceId)?.size ?? 0) > 0;
 
   function sendState(room: Room): void {
     const now = clock();
-    for (const player of room.players.values()) {
-      if (player.isConnected && isSeatedIn(room, player.id)) io.to(player.id).emit(ROOM_STATE, buildRoomState(room, player.id, now));
-    }
+    for (const deviceId of seatedMemberIds(room)) io.to(deviceId).emit(ROOM_STATE, buildRoomState(room, deviceId, now));
   }
 
   function deliver(room: Room, effect: Effect): void {
@@ -104,12 +123,12 @@ export function attachSocketHandlers(io: Server, manager: RoomManager, clock: ()
   function runAction(deviceId: string, event: string, action: ActionHandler, args: unknown[]): void {
     const { payload, ack } = splitPayloadAndAck(args);
     const roomBefore = manager.roomOf(deviceId);
-    const response = attempt(event, () => action(payload, clock()), SERVER_FAULT);
+    const response = resultOrFallback(event, () => action(payload, clock()), SERVER_FAULT);
     const roomAfter = manager.roomOf(deviceId);
-    attempt(`${event} flush`, () => {
+    runIsolated(`${event} flush`, () => {
       flush(roomBefore);
       if (roomAfter !== roomBefore) flush(roomAfter);
-    }, undefined);
+    });
     ack?.(response);
   }
 
@@ -132,19 +151,19 @@ export function attachSocketHandlers(io: Server, manager: RoomManager, clock: ()
     const auth = socket.data.auth as ClientAuth;
     const { deviceId } = auth;
     socket.join(deviceId);
-    attempt('reconnect', () => flush(manager.reconnect(deviceId, clock())), undefined);
+    runIsolated('reconnect', () => flush(manager.reconnect(deviceId, clock())));
 
     for (const [event, action] of Object.entries(actionsFor(auth))) {
       socket.on(event, (...args: unknown[]) => runAction(deviceId, event, action, args));
     }
-    socket.on(LOCATION_UPDATE, (raw: unknown) => attempt(LOCATION_UPDATE, () => applyLocation(deviceId, raw), undefined));
-    socket.on('disconnect', () => attempt('disconnect', () => releaseDevice(deviceId), undefined));
+    socket.on(LOCATION_UPDATE, (raw: unknown) => runIsolated(LOCATION_UPDATE, () => applyLocation(deviceId, raw)));
+    socket.on('disconnect', () => runIsolated('disconnect', () => releaseDevice(deviceId)));
   }
 
   function tick(tickNumber: number): void {
     manager.tick(clock());
     const withFullState = tickNumber % TICKS_PER_FULL_STATE === 0;
-    for (const room of manager.rooms.values()) attempt(`tick ${room.code}`, () => flush(room, withFullState), undefined);
+    for (const room of manager.rooms.values()) runIsolated(`tick ${room.code}`, () => flush(room, withFullState));
   }
 
   io.use((socket, next) => {
@@ -156,6 +175,6 @@ export function attachSocketHandlers(io: Server, manager: RoomManager, clock: ()
   io.on('connection', onConnection);
 
   let tickCount = 0;
-  const timer = setInterval(() => attempt('tick', () => tick(++tickCount), undefined), TICK_INTERVAL_MS);
+  const timer = setInterval(() => runIsolated('tick', () => tick(++tickCount)), tickIntervalMs);
   return () => clearInterval(timer);
 }

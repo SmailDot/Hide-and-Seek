@@ -30,9 +30,13 @@ describe('mergeConfig', () => {
     ['unknown field', { foo: 1 }],
     ['bad enum', { captureMode: 'ZOMBIE' }],
     ['non-array selectedGhostIds', { selectedGhostIds: 'p1' }],
+    ['more selectedGhostIds than a room holds', { selectedGhostIds: Array.from({ length: 31 }, (_, i) => `p${i}`) }],
     ['patch is not an object', null],
   ])('rejects %s with INVALID_CONFIG', (_name, patch) => expect(err(patch)).toBe('INVALID_CONFIG'));
-  it('accepts a valid circle fence', () => expect(err({ geofence: circle })).toBe('ok'));
+  it('accepts one selectedGhostId per seat in a full room', () => {
+    expect(err({ selectedGhostIds: Array.from({ length: 30 }, (_, i) => `p${i}`) })).toBe('ok');
+  });
+  it('accepts a valid circle fence',() => expect(err({ geofence: circle })).toBe('ok'));
   it.each([
     ['radius 99', { ...circle, radiusMeters: 99 }],
     ['radius 2001', { ...circle, radiusMeters: 2001 }],

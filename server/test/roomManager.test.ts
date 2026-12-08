@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { RoomManager, ROOM_IDLE_TTL_MS } from '../src/engine/RoomManager.js';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  MAX_ROOMS, ROOM_CREATION_WINDOW_MS, ROOM_CREATIONS_PER_WINDOW, RoomManager, ROOM_IDLE_TTL_MS,
+} from '../src/engine/RoomManager.js';
 import { emitted, fence, HUNT, mulberry32, T0 } from './helpers.js';
 
 const auth = (id: string) => ({ deviceId: id, nickname: id, platform: 'web' as const });
@@ -197,5 +199,60 @@ describe('RoomManager edge cases', () => {
     m.rooms.get(code)!.start('h', T0);
     m.tick(HUNT);
     expect(m.rooms.get(code)?.phase).toBe('HUNTING');
+  });
+  it('keeps ticking the other rooms when one room throws', () => {
+    const m = new RoomManager();
+    const broken = m.rooms.get(codeOf(m.create(auth('x'), {}, T0)))!;
+    const code = codeOf(m.create(auth('h'), { config: { geofence: fence } }, T0));
+    m.join(auth('p'), { roomCode: code }, T0);
+    m.rooms.get(code)!.start('h', T0);
+    broken.tick = () => { throw new Error('room exploded'); };
+    const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      m.tick(HUNT);
+      expect(m.rooms.get(code)?.phase).toBe('HUNTING');
+      expect(logError).toHaveBeenCalledWith(expect.stringContaining(broken.code), expect.objectContaining({ message: 'room exploded' }));
+    } finally {
+      logError.mockRestore();
+    }
+  });
+});
+
+describe('RoomManager creation limits', () => {
+  const createdBy = (m: RoomManager, deviceId: string, now: number) => m.create(auth(deviceId), {}, now);
+
+  it(`lets one device create ${ROOM_CREATIONS_PER_WINDOW} rooms per window and refuses the next with RATE_LIMITED`, () => {
+    const m = new RoomManager();
+    for (let i = 0; i < ROOM_CREATIONS_PER_WINDOW; i++) expect(createdBy(m, 'a', T0 + i)).toMatchObject({ ok: true });
+    expect(createdBy(m, 'a', T0 + ROOM_CREATIONS_PER_WINDOW)).toMatchObject({ ok: false, errorCode: 'RATE_LIMITED' });
+  });
+  it('lets the device create again once its oldest creation leaves the window', () => {
+    const m = new RoomManager();
+    for (let i = 0; i < ROOM_CREATIONS_PER_WINDOW; i++) createdBy(m, 'a', T0);
+    expect(createdBy(m, 'a', T0 + ROOM_CREATION_WINDOW_MS)).toMatchObject({ ok: true });
+  });
+  it('limits each device independently', () => {
+    const m = new RoomManager();
+    for (let i = 0; i < ROOM_CREATIONS_PER_WINDOW; i++) createdBy(m, 'a', T0);
+    expect(createdBy(m, 'b', T0)).toMatchObject({ ok: true });
+  });
+  it('does not count creations refused for an invalid config', () => {
+    const m = new RoomManager();
+    for (let i = 0; i < ROOM_CREATIONS_PER_WINDOW; i++) m.create(auth('a'), { config: 'bad' }, T0);
+    expect(createdBy(m, 'a', T0)).toMatchObject({ ok: true });
+  });
+  it(`refuses new rooms with RATE_LIMITED once the server holds ${MAX_ROOMS}`, () => {
+    const m = new RoomManager(mulberry32(7));
+    for (let i = 0; i < MAX_ROOMS; i++) createdBy(m, `device-${i}`, T0);
+    expect(m.rooms.size).toBe(MAX_ROOMS);
+    expect(createdBy(m, 'late', T0)).toMatchObject({ ok: false, errorCode: 'RATE_LIMITED', message: expect.stringMatching(/capacity/) });
+  });
+  it('forgets a device creation history once it is older than the window', () => {
+    const m = new RoomManager();
+    createdBy(m, 'a', T0);
+    m.tick(T0 + ROOM_CREATION_WINDOW_MS - 1);
+    expect(m.trackedCreatorCount).toBe(1);
+    m.tick(T0 + ROOM_CREATION_WINDOW_MS);
+    expect(m.trackedCreatorCount).toBe(0);
   });
 });

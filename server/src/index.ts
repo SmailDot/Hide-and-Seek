@@ -1,9 +1,9 @@
-import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type Server as HttpServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { Server } from 'socket.io';
 import { RoomManager } from './engine/RoomManager.js';
-import { attachSocketHandlers } from './socket.js';
+import { attachSocketHandlers, TICK_INTERVAL_MS } from './socket.js';
 
 type CorsOrigin = string | RegExp;
 
@@ -12,6 +12,12 @@ export interface RunningServer {
   close(): Promise<void>;
 }
 
+export interface ServerOptions {
+  manager?: RoomManager;
+  tickIntervalMs?: number;
+}
+
+export const MAX_PAYLOAD_BYTES = 16 * 1024;
 const HEALTH_PATH = '/health';
 const PING_INTERVAL_MS = 25_000;
 const PING_TIMEOUT_MS = 20_000;
@@ -25,18 +31,21 @@ function serveHttp(request: IncomingMessage, response: ServerResponse): void {
   else response.writeHead(404).end();
 }
 
-export async function startServer(
-  port: number,
-  corsOrigins: CorsOrigin[],
-  manager: RoomManager = new RoomManager(),
-): Promise<RunningServer> {
-  const http = createServer(serveHttp);
-  const io = new Server(http, { pingInterval: PING_INTERVAL_MS, pingTimeout: PING_TIMEOUT_MS, cors: { origin: corsOrigins } });
-  const stopTicking = attachSocketHandlers(io, manager);
-  await new Promise<void>((resolve, reject) => {
+function listen(http: HttpServer, port: number): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
     http.once('error', reject);
     http.listen(port, resolve);
   });
+}
+
+export async function startServer(port: number, corsOrigins: CorsOrigin[], options: ServerOptions = {}): Promise<RunningServer> {
+  const { manager = new RoomManager(), tickIntervalMs = TICK_INTERVAL_MS } = options;
+  const http = createServer(serveHttp);
+  await listen(http, port);
+  const io = new Server(http, {
+    pingInterval: PING_INTERVAL_MS, pingTimeout: PING_TIMEOUT_MS, maxHttpBufferSize: MAX_PAYLOAD_BYTES, cors: { origin: corsOrigins },
+  });
+  const stopTicking = attachSocketHandlers(io, manager, { clock: Date.now, tickIntervalMs });
   return {
     port: (http.address() as AddressInfo).port,
     close: () => new Promise<void>((resolve, reject) => {

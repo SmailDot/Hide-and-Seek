@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { io as connect, type Socket } from 'socket.io-client';
 import { RoomManager } from '../src/engine/RoomManager.js';
-import { startServer } from '../src/index.js';
+import { MAX_PAYLOAD_BYTES, startServer } from '../src/index.js';
 import { TICK_INTERVAL_MS } from '../src/socket.js';
 import type { PlayerPublicState, RoomStatePayload } from '../src/types/protocol.js';
 import { fence } from './helpers.js';
@@ -11,6 +11,9 @@ const BOB = 'device-bbbb-0002';
 const CAROL = 'device-cccc-0003';
 const SLOW_TEST_MS = 10_000;
 const ACK_TIMEOUT_MS = 2_000;
+const PROMPT_DELIVERY_MS = 1_000;
+const PERIODIC_STATE_DISABLED_MS = 3_600_000;
+const OVERSIZED_PAYLOAD = 'x'.repeat(MAX_PAYLOAD_BYTES + 1);
 
 let server: Awaited<ReturnType<typeof startServer>>;
 const clients: Socket[] = [];
@@ -21,8 +24,21 @@ const client = (deviceId: string, nickname: string) => {
   clients.push(s);
   return s;
 };
-const waitFor = <T>(s: Socket, event: string, pred: (p: T) => boolean = () => true) =>
-  new Promise<T>((resolve) => { const h = (p: T) => { if (pred(p)) { s.off(event, h); resolve(p); } }; s.on(event, h); });
+const waitFor = <T>(s: Socket, event: string, pred: (p: T) => boolean = () => true, withinMs?: number) =>
+  new Promise<T>((resolve, reject) => {
+    const deadline = withinMs === undefined ? undefined : setTimeout(() => {
+      s.off(event, h);
+      reject(new Error(`no matching ${event} within ${withinMs} ms`));
+    }, withinMs);
+    const h = (p: T) => { if (pred(p)) { s.off(event, h); clearTimeout(deadline); resolve(p); } };
+    s.on(event, h);
+  });
+const promptly = <T>(s: Socket, event: string, pred: (p: T) => boolean = () => true) =>
+  waitFor<T>(s, event, pred, PROMPT_DELIVERY_MS);
+async function restartServer(options: Parameters<typeof startServer>[2]): Promise<void> {
+  await server.close();
+  server = await startServer(0, [], options);
+}
 const connected = (s: Socket) => new Promise<void>((r) => s.on('connect', () => r()));
 const playerIn = (state: RoomStatePayload, playerId: string): PlayerPublicState | undefined =>
   state.players.find((player) => player.playerId === playerId);
@@ -84,6 +100,31 @@ describe('server integration', () => {
   });
 });
 
+describe('startup failures', () => {
+  it.each([
+    ['an occupied port', () => server.port],
+    ['a non-numeric port', () => Number('abc')],
+  ])('rejects %s and leaves no tick timer running', async (_name, portToUse) => {
+    vi.useFakeTimers({ toFake: ['setInterval'] });
+    try {
+      await expect(startServer(portToUse(), [])).rejects.toThrow();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('transport limits', () => {
+  it('disconnects a client whose message exceeds the payload cap', async () => {
+    const a = client(ALICE, 'Alice');
+    await connected(a);
+    const dropped = new Promise<string>((resolve) => a.on('disconnect', resolve));
+    a.emit('capture:attempt', { code: OVERSIZED_PAYLOAD });
+    expect(await dropped).toMatch(/^transport (close|error)$/);
+  });
+});
+
 describe('untrusted payloads', () => {
   it('answers INVALID_ACTION to a referee action with a null payload', async () => {
     const a = client(ALICE, 'Alice');
@@ -118,7 +159,7 @@ describe('untrusted payloads', () => {
     class ExplodingRoomManager extends RoomManager {
       override create(): never { throw new Error('engine exploded'); }
     }
-    server = await startServer(0, [], new ExplodingRoomManager());
+    server = await startServer(0, [], { manager: new ExplodingRoomManager() });
     const logError = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       const a = client(ALICE, 'Alice');
@@ -131,48 +172,68 @@ describe('untrusted payloads', () => {
   });
 });
 
-describe('seats and connections', () => {
+describe('seats and connections, delivered without waiting for the periodic state', () => {
+  beforeEach(() => restartServer({ tickIntervalMs: PERIODIC_STATE_DISABLED_MS }));
+
+  it('sends the creator its new room state at once', async () => {
+    const a = client(ALICE, 'Alice');
+    await connected(a);
+    const firstState = promptly<RoomStatePayload>(a, 'room:state');
+    const { data } = await a.emitWithAck('room:create', {});
+    expect(await firstState).toMatchObject({ roomCode: data.roomCode, selfPlayerId: ALICE });
+  });
+  it('seats a creator who asks to referee as REFEREE', async () => {
+    const a = client(ALICE, 'Alice');
+    await connected(a);
+    const firstState = promptly<RoomStatePayload>(a, 'room:state');
+    await a.emitWithAck('room:create', { joinAsReferee: true });
+    expect(playerIn(await firstState, ALICE)?.role).toBe('REFEREE');
+  });
   it('a reconnecting device regains its seat with fresh state and its capture code', async () => {
     const a = client(ALICE, 'Alice');
     const b = client(BOB, 'Bob');
     await lobbyOf(a, b);
-    const bobHiding = waitFor<RoomStatePayload>(b, 'room:state', (st) => st.phase === 'HIDING');
+    const bobHiding = promptly<RoomStatePayload>(b, 'room:state', (st) => st.phase === 'HIDING');
     await a.emitWithAck('room:start', {});
     await bobHiding;
 
-    const aliceSeesBobGone = waitFor<RoomStatePayload>(a, 'room:state', (st) => playerIn(st, BOB)?.isConnected === false);
+    const aliceSeesBobGone = promptly<RoomStatePayload>(a, 'room:state', (st) => playerIn(st, BOB)?.isConnected === false);
     b.close();
     await aliceSeesBobGone;
 
-    const aliceSeesBobBack = waitFor<RoomStatePayload>(a, 'room:state', (st) => playerIn(st, BOB)?.isConnected === true);
+    const aliceSeesBobBack = promptly<RoomStatePayload>(a, 'room:state', (st) => playerIn(st, BOB)?.isConnected === true);
     const bobAgain = client(BOB, 'Bob');
     const [state, code] = await Promise.all([
-      waitFor<RoomStatePayload>(bobAgain, 'room:state'),
-      waitFor<{ pin4: string }>(bobAgain, 'player:capture_code'),
+      promptly<RoomStatePayload>(bobAgain, 'room:state'),
+      promptly<{ pin4: string }>(bobAgain, 'player:capture_code'),
     ]);
     expect(state).toMatchObject({ phase: 'HIDING', selfPlayerId: BOB });
     expect(code.pin4).toMatch(/^\d{4}$/);
     await aliceSeesBobBack;
   });
-  it('keeps a device connected while another of its sockets is still open', async () => {
-    const a = client(ALICE, 'Alice');
-    const firstTab = client(BOB, 'Bob');
-    await lobbyOf(a, firstTab);
-    const secondTab = client(BOB, 'Bob');
-    await waitFor(secondTab, 'room:state');
-
-    const closedAt = Date.now();
-    firstTab.close();
-    const stateAfterClose = await waitFor<RoomStatePayload>(a, 'room:state', (st) => st.serverTimeMs >= closedAt + TICK_INTERVAL_MS);
-    expect(playerIn(stateAfterClose, BOB)?.isConnected).toBe(true);
-  }, SLOW_TEST_MS);
   it('announces a departure to the old room when its member creates another room', async () => {
     const a = client(ALICE, 'Alice');
     const b = client(BOB, 'Bob');
     await lobbyOf(a, b);
-    const aliceAlone = waitFor<RoomStatePayload>(a, 'room:state', (st) => st.players.length === 1);
+    const aliceAlone = promptly<RoomStatePayload>(a, 'room:state', (st) => st.players.length === 1);
     expect(await b.emitWithAck('room:create', {})).toMatchObject({ ok: true });
     expect(playerIn(await aliceAlone, BOB)).toBeUndefined();
+  });
+  it('stops sending the old room state to a device that moved on mid-game', async () => {
+    const a = client(ALICE, 'Alice');
+    const b = client(BOB, 'Bob');
+    const c = client(CAROL, 'Carol');
+    await lobbyOf(a, b, c);
+    await a.emitWithAck('room:start', {});
+    const { data } = await b.emitWithAck('room:create', {});
+    const roomsSeenByBob: string[] = [];
+    b.on('room:state', (st: RoomStatePayload) => roomsSeenByBob.push(st.roomCode));
+
+    const carolSeesPause = promptly<RoomStatePayload>(c, 'room:state', (st) => st.phase === 'PAUSED');
+    await a.emitWithAck('referee:action', { action: 'PAUSE' });
+    await carolSeesPause;
+    await b.emitWithAck('room:update_config', { config: { gameDurationSec: 900 } });
+    expect(roomsSeenByBob).toEqual([data.roomCode]);
   });
   it('stops broadcasting the old room to a device that moved on mid-game', async () => {
     const a = client(ALICE, 'Alice');
@@ -190,6 +251,21 @@ describe('seats and connections', () => {
     await b.emitWithAck('room:update_config', { config: { gameDurationSec: 900 } });
     expect(pausesSeenByBob).toEqual([]);
   });
+});
+
+describe('multiple sockets per device', () => {
+  it('keeps a device connected while another of its sockets is still open', async () => {
+    const a = client(ALICE, 'Alice');
+    const firstTab = client(BOB, 'Bob');
+    await lobbyOf(a, firstTab);
+    const secondTab = client(BOB, 'Bob');
+    await waitFor(secondTab, 'room:state');
+
+    const closedAt = Date.now();
+    firstTab.close();
+    const stateAfterClose = await waitFor<RoomStatePayload>(a, 'room:state', (st) => st.serverTimeMs >= closedAt + TICK_INTERVAL_MS);
+    expect(playerIn(stateAfterClose, BOB)?.isConnected).toBe(true);
+  }, SLOW_TEST_MS);
 });
 
 describe('referee kick', () => {
