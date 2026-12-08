@@ -3,8 +3,8 @@ import { CaptureCodes } from '../security/captureCodes.js';
 import { FailureLimiter } from '../security/rateLimit.js';
 import type {
   AckResponse, AntiCheatAlertPayload, AntiCheatFlag, CaptureCodePayload, CaptureReason, ErrorCode, GameEndReason, GameEndedPayload,
-  GamePhase, LocationUpdatePayload, OobWarningPayload, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation,
-  PlayerRole, PlayerStatus, RoomConfig, ServerEventName,
+  GamePausedPayload, GamePhase, LocationUpdatePayload, OobWarningPayload, Platform, PlayerCapturedPayload, PlayerEndStat, PlayerLocation,
+  PlayerRole, PlayerStatus, RefereeAction, RefereeActionPayload, RefereeBroadcastPayload, RoomConfig, ServerEventName,
 } from '../types/protocol.js';
 import { type CaptureCode, parseCaptureCode } from './captureCode.js';
 import { MAX_ROOM_PLAYERS, mergeConfig } from './config.js';
@@ -19,6 +19,10 @@ export const GOOD_ACCURACY_M = 50;
 const MIN_CONTESTANTS = 2;
 const MS_PER_SECOND = 1000;
 const MIN_LOCATION_INTERVAL_MS = 500;
+const MAX_BROADCAST_LENGTH = 200;
+const HOST_PLAYER_ACTIONS: ReadonlySet<RefereeAction> = new Set(['KICK', 'BROADCAST', 'PAUSE', 'RESUME', 'END_GAME']);
+
+type RefereeActionHandler = (actor: Player, request: RefereeActionPayload, now: number) => AckResponse;
 
 export type Effect =
   | { type: 'emit'; to: string[] | 'ALL'; event: ServerEventName; payload: unknown }
@@ -55,7 +59,10 @@ export interface Player {
 const OK: AckResponse = Object.freeze({ ok: true });
 const fail = (errorCode: ErrorCode, message: string): AckResponse => ({ ok: false, errorCode, message });
 
+const isRunningPhase = (phase: GamePhase): phase is 'HIDING' | 'HUNTING' => phase === 'HIDING' || phase === 'HUNTING';
 const isReferee = (player: Player) => player.role === 'REFEREE';
+const mayUseRefereeAction = (actor: Player, action: RefereeAction) =>
+  isReferee(actor) || (actor.isHost && HOST_PLAYER_ACTIONS.has(action));
 const isContestant = (player: Player) => !isReferee(player);
 const isLivingHuman = (player: Player) => player.role === 'HUMAN' && player.status === 'ALIVE';
 const isLivingGhost = (player: Player) => player.role === 'GHOST' && player.status === 'ALIVE';
@@ -69,8 +76,11 @@ const trustworthyFix = (player: Player, now: number): PlayerLocation | null => {
   const fix = player.location;
   return fix && now - fix.updatedAtMs <= LOCATION_FRESH_MS && isPreciseFix(fix.accuracy) ? fix : null;
 };
-const graceExpiredBeforeGameEnd = (player: Player, now: number, gameEndsAtMs: number) =>
-  player.oobDeadlineMs !== null && player.oobDeadlineMs <= now && player.oobDeadlineMs < gameEndsAtMs;
+const expiredBeforeGameEnd = (deadlineMs: number | null, now: number, gameEndsAtMs: number) =>
+  deadlineMs !== null && deadlineMs <= now && deadlineMs < gameEndsAtMs;
+const reconnectDeadline = (player: Player) =>
+  player.disconnectedAtMs === null ? null : player.disconnectedAtMs + RECONNECT_GRACE_MS;
+const shiftedBy = (timeMs: number | null, deltaMs: number) => (timeMs === null ? null : timeMs + deltaMs);
 
 function shuffled<T>(items: T[], rng: () => number): T[] {
   const result = [...items];
@@ -106,6 +116,15 @@ export class Room {
   private lastTickMs = 0;
   private readonly captureCodes: CaptureCodes;
   private readonly captureFailures = new FailureLimiter();
+  private readonly refereeActionHandlers = new Map<RefereeAction, RefereeActionHandler>([
+    ['KICK', (actor, request) => this.kick(actor, request.targetPlayerId)],
+    ['FORCE_GHOST', (_actor, request, now) => this.forceGhost(request.targetPlayerId, now)],
+    ['FORCE_HUMAN', (_actor, request, now) => this.forceHuman(request.targetPlayerId, now)],
+    ['BROADCAST', (actor, request, now) => this.broadcast(actor, request.message, now)],
+    ['PAUSE', (actor, _request, now) => this.pause(actor, now)],
+    ['RESUME', (actor, _request, now) => this.resume(actor, now)],
+    ['END_GAME', (_actor, _request, now) => this.endGameByReferee(now)],
+  ]);
 
   constructor(readonly code: string, public config: RoomConfig, private readonly rng: () => number = Math.random) {
     this.captureCodes = new CaptureCodes(rng);
@@ -245,8 +264,131 @@ export class Room {
     return OK;
   }
 
+  refereeAction(id: string, request: RefereeActionPayload, now: number): AckResponse {
+    const actor = this.players.get(id);
+    if (!actor || !mayUseRefereeAction(actor, request.action)) return fail('UNAUTHORIZED', 'not allowed to use this action');
+    const handle = this.refereeActionHandlers.get(request.action);
+    if (!handle) return fail('INVALID_ACTION', `unknown action ${request.action}`);
+    return handle(actor, request, now);
+  }
+
+  restart(id: string, _now: number): AckResponse {
+    if (!this.isHost(id)) return fail('UNAUTHORIZED', 'only the host can restart');
+    if (this.phase !== 'ENDED') return fail('INVALID_ACTION', 'restart is only possible after the game ends');
+    for (const player of this.contestants()) this.prepareForRound(player, 'HUMAN');
+    this.phase = 'LOBBY';
+    this.dirty = true;
+    return OK;
+  }
+
+  private member(id: string | undefined): Player | undefined {
+    return id === undefined ? undefined : this.players.get(id);
+  }
+
+  private kick(actor: Player, targetId: string | undefined): AckResponse {
+    const target = this.member(targetId);
+    if (!target || target === actor) return fail('INVALID_ACTION', 'kick needs another member of the room');
+    this.players.delete(target.id);
+    this.captureCodes.revoke(target.id);
+    this.effects.push({ type: 'kick', playerId: target.id });
+    if (target.isHost) this.transferHost();
+    this.endGameIfDecided();
+    this.dirty = true;
+    return OK;
+  }
+
+  private forceGhost(targetId: string | undefined, now: number): AckResponse {
+    const target = this.member(targetId);
+    if (!this.isActive() || !target || !isLivingHuman(target)) {
+      return fail('INVALID_ACTION', 'FORCE_GHOST needs a living human during the game');
+    }
+    this.settleSurvival(now);
+    this.convertToGhost(target, 'REFEREE');
+    this.endGameIfDecided();
+    this.dirty = true;
+    return OK;
+  }
+
+  private forceHuman(targetId: string | undefined, now: number): AckResponse {
+    const target = this.member(targetId);
+    if (!this.isActive() || !target || isReferee(target) || isLivingHuman(target)) {
+      return fail('INVALID_ACTION', 'FORCE_HUMAN needs a ghost or knocked-out human during the game');
+    }
+    this.settleSurvival(now);
+    if (target.isOutOfBounds) this.liftOutOfBounds(target);
+    target.role = 'HUMAN';
+    target.status = 'ALIVE';
+    this.issueCaptureCode(target.id, this.gameClock(now));
+    this.endGameIfDecided();
+    this.dirty = true;
+    return OK;
+  }
+
+  private broadcast(actor: Player, message: unknown, now: number): AckResponse {
+    const text = typeof message === 'string' ? message.trim().slice(0, MAX_BROADCAST_LENGTH) : '';
+    if (!text) return fail('INVALID_ACTION', 'broadcast message is empty');
+    const broadcast: RefereeBroadcastPayload = { senderName: actor.nickname, message: text, sentAtMs: now };
+    this.emit('ALL', 'referee:broadcast', broadcast);
+    return OK;
+  }
+
+  private pause(actor: Player, now: number): AckResponse {
+    const phase = this.phase;
+    if (!isRunningPhase(phase)) return fail('INVALID_ACTION', 'only a running game can be paused');
+    this.accrueSurvival(now);
+    this.pausedPhase = phase;
+    this.pausedAtMs = now;
+    this.phase = 'PAUSED';
+    this.announcePause(actor, true, now);
+    return OK;
+  }
+
+  private resume(actor: Player, now: number): AckResponse {
+    if (this.phase !== 'PAUSED') return fail('INVALID_ACTION', 'the game is not paused');
+    this.shiftClocks(now - this.pausedAtMs!);
+    this.phase = this.pausedPhase!;
+    this.pausedPhase = null;
+    this.pausedAtMs = null;
+    for (const human of this.contestants().filter(isLivingHuman)) this.sendCaptureCode(human.id);
+    this.announcePause(actor, false, now);
+    return OK;
+  }
+
+  private shiftClocks(deltaMs: number): void {
+    this.phaseEndsAtMs = shiftedBy(this.phaseEndsAtMs, deltaMs);
+    this.nextRadarAtMs = shiftedBy(this.nextRadarAtMs, deltaMs);
+    this.radarActiveUntilMs = shiftedBy(this.radarActiveUntilMs, deltaMs);
+    this.lastTickMs += deltaMs;
+    for (const player of this.players.values()) {
+      player.oobDeadlineMs = shiftedBy(player.oobDeadlineMs, deltaMs);
+      player.disconnectedAtMs = shiftedBy(player.disconnectedAtMs, deltaMs);
+    }
+    this.captureCodes.shift(deltaMs);
+  }
+
+  private announcePause(actor: Player, paused: boolean, now: number): void {
+    const announcement: GamePausedPayload = { paused, byName: actor.nickname, atMs: now };
+    this.emit('ALL', 'game:paused', announcement);
+    this.dirty = true;
+  }
+
+  private endGameByReferee(now: number): AckResponse {
+    if (!this.isActive()) return fail('INVALID_ACTION', 'no game is in progress');
+    this.settleSurvival(now);
+    this.endGame('REFEREE_ENDED');
+    return OK;
+  }
+
+  private gameClock(now: number): number {
+    return this.pausedAtMs ?? now;
+  }
+
+  private settleSurvival(now: number): void {
+    if (this.isRunning()) this.accrueSurvival(now);
+  }
+
   private isRunning(): boolean {
-    return this.phase === 'HIDING' || this.phase === 'HUNTING';
+    return isRunningPhase(this.phase);
   }
 
   private emit(to: string[] | 'ALL', event: ServerEventName, payload: unknown): void {
@@ -292,6 +434,7 @@ export class Room {
   private advanceGame(now: number): void {
     this.accrueSurvival(now);
     this.penaliseGraceOverstays(now);
+    this.eliminateAbandonedSeats(now);
     if (this.endGameIfDecided()) return;
     if (this.phase === 'HIDING' && this.isPhaseOver(now)) this.enterHunting();
     if (this.phase === 'HUNTING' && this.isPhaseOver(now)) {
@@ -399,7 +542,7 @@ export class Room {
   }
 
   private retireFromGame(player: Player, now: number): void {
-    if (this.isRunning()) this.accrueSurvival(now);
+    this.settleSurvival(now);
     if (player.status === 'ALIVE') this.eliminate(player, 'LEFT');
     player.isConnected = false;
     player.disconnectedAtMs = now;
@@ -495,7 +638,17 @@ export class Room {
   private penaliseGraceOverstays(now: number): void {
     const gameEndsAtMs = this.gameEndsAtMs();
     for (const human of this.contestants().filter(isLivingHuman)) {
-      if (graceExpiredBeforeGameEnd(human, now, gameEndsAtMs)) this.applyOobPenalty(human);
+      if (expiredBeforeGameEnd(human.oobDeadlineMs, now, gameEndsAtMs)) this.applyOobPenalty(human);
+    }
+  }
+
+  private eliminateAbandonedSeats(now: number): void {
+    const gameEndsAtMs = this.gameEndsAtMs();
+    for (const player of this.contestants().filter((contestant) => contestant.status === 'ALIVE')) {
+      if (expiredBeforeGameEnd(reconnectDeadline(player), now, gameEndsAtMs)) {
+        this.eliminate(player, 'DISCONNECTED');
+        this.dirty = true;
+      }
     }
   }
 

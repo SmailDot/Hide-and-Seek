@@ -97,9 +97,9 @@ describe('Room capture', () => {
     expect(emitted(room.drainEffects(), 'game:ended')[0].payload).toMatchObject({ winner: 'GHOST', reason: 'ALL_HUMANS_CAUGHT' });
   });
 
-  it('a paused game refuses capture with GAME_PAUSED (phase forced until pause exists)', () => {
+  it('a paused game refuses capture with GAME_PAUSED', () => {
     const room = ready();
-    room.phase = 'PAUSED';
+    room.refereeAction('p0', { action: 'PAUSE' }, T);
     expect(room.attemptCapture('p0', qr(room, 'p1'), T)).toMatchObject({ errorCode: 'GAME_PAUSED' });
   });
   it('an unknown requester is UNAUTHORIZED', () => {

@@ -270,7 +270,7 @@ describe('Room location: review fixes', () => {
   it('does not accumulate distance while paused', () => {
     const room = huntingRoom();
     move(room, 'p1', 0, HUNT + 1000);
-    room.phase = 'PAUSED';
+    room.refereeAction('p0', { action: 'PAUSE' }, HUNT + 1000);
     move(room, 'p1', 30, HUNT + 20_000);
     expect(room.players.get('p1')?.distanceMeters).toBe(0);
   });

@@ -159,6 +159,16 @@ export interface PlayerCapturedPayload {
   captorName: string | null;
   reason: CaptureReason;
 }
+export interface GamePausedPayload {
+  paused: boolean;
+  byName: string;
+  atMs: number;
+}
+export interface RefereeBroadcastPayload {
+  senderName: string;
+  message: string;
+  sentAtMs: number;
+}
 export interface AntiCheatAlertPayload {
   suspectId: string;
   nickname: string;
